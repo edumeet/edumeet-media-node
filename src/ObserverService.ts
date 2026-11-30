@@ -546,7 +546,7 @@ export class ObserverService extends Observer {
 				targetKey = `${prefix}/${file.callId}/${file.clientId}~${created}.jsonl`;
 			}
 
-			await uploader.upload({ key: targetKey, sourcePath: file.sourcePath, contentType: 'application/x-ndjson' });
+			await uploader.upload({ key: targetKey, sourcePath: file.sourcePath, contentType: 'application/x-ndjson', compressible: true });
 
 			logger.info(
 				'%s uploaded [key: %s, bytes: %d] from %s, deletedAfterUpload: %s',
@@ -619,7 +619,7 @@ export class ObserverService extends Observer {
 				return;
 			}
 
-			await uploader.upload({ key: targetKey, sourcePath: file.sourcePath, contentType: 'application/x-ndjson' });
+			await uploader.upload({ key: targetKey, sourcePath: file.sourcePath, contentType: 'application/x-ndjson', compressible: true });
 
 			logger.info(
 				'%s uploaded [key: %s, bytes: %d] from %s, deletedAfterUpload: %s',

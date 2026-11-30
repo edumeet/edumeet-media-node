@@ -33,6 +33,14 @@ export type UploadOptions = {
 	/** Read the payload from this file instead. Takes precedence over `body`. */
 	sourcePath?: string;
 	contentType: string;
+
+	/**
+	 * May be stored compressed, if the uploader is set to. Only for objects that
+	 * are read by HTTP clients, which undo `Content-Encoding` on their own:
+	 * client sample files, read by browsers. Not for what servers read with an
+	 * SDK, such as call summaries.
+	 */
+	compressible?: boolean;
 };
 
 export type Uploader = {
@@ -48,7 +56,8 @@ export type Uploader = {
 	/**
 	 * The size of the object already stored under `key`, or undefined when there
 	 * is none. Optional: a backend that cannot tell leaves it out, and callers
-	 * then write without checking.
+	 * then write without checking. For an object stored compressed, the size
+	 * before compression, so it compares with the file it came from.
 	 */
 	head?(key: string): Promise<{ size: number } | undefined>;
 }

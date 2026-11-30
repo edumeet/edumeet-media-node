@@ -123,6 +123,7 @@ s3://<bucket>[/<keyPrefix>][?<param>=<value>&...]
 | `credentialsEnv` | none | Reads `<PREFIX>_ACCESS_KEY_ID` and `<PREFIX>_SECRET_ACCESS_KEY`, plus optional `<PREFIX>_SESSION_TOKEN`. |
 | `maxAttempts` | SDK default | Maximum total requests, including the first; integer >= 1. |
 | `deleteAfterUpload` | `true` | Delete the staged JSONL file after a successful upload. |
+| `compress` | none | `gzip`: store client sample files and parts gzip-compressed, with `Content-Encoding: gzip` and their size before compression in `x-amz-meta-source-size`. Browsers undo the encoding by themselves; a reader that fetches through its own server must decode it (the stats dashboard does from [edumeet-stats-dashboard#14](https://github.com/edumeet/edumeet-stats-dashboard/pull/14)). Call summaries and router samples stay uncompressed. S3 only. Remove it before going back to an older image: one that does not know `compress` rejects the URI and turns uploads off, with only a warning in the log. |
 
 #### HTTP
 

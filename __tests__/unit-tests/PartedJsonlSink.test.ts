@@ -338,6 +338,8 @@ describe('ObserverService - parts', () => {
 		// The first part is out while the client is still there.
 		expect(await until(() => calls.length === 1)).toBe(true);
 		expect(calls[0].key).toBe('rooms.example.org/room-1/call-1/client-1~1700000000000.jsonl');
+		// Read by browsers only, so it may be stored compressed.
+		expect(calls[0].compressible).toBe(true);
 		expect(await until(async () => !(await exists(calls[0].sourcePath)))).toBe(true);
 
 		sink.end();

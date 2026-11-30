@@ -60,6 +60,9 @@ export type S3Config = {
 	credentialsEnv?: string;
 	maxAttempts?: number;
 	deleteAfterUpload?: boolean;
+
+	/** `gzip`: client sample files are stored compressed, with `Content-Encoding: gzip`. */
+	compress?: 'gzip';
 };
 
 /** Target described by an `http://` or `https://` value. */
@@ -95,7 +98,7 @@ export class SamplesUploadUriError extends Error {
 	}
 }
 
-const S3_PARAMS = [ 'endpoint', 'region', 'pathStyle', 'credentialsEnv', 'maxAttempts', 'deleteAfterUpload' ];
+const S3_PARAMS = [ 'endpoint', 'region', 'pathStyle', 'credentialsEnv', 'maxAttempts', 'deleteAfterUpload', 'compress' ];
 const HTTP_PARAMS = [ 'credentialsEnv', 'maxAttempts', 'deleteAfterUpload' ];
 
 /** S3 (and MinIO) bucket naming rules, loosely enforced. */
@@ -278,6 +281,11 @@ const parseS3Uri = (value: string, env: NodeJS.ProcessEnv): S3Config => {
 	const deleteAfterUpload = deleteAfterUploadParam !== null
 		? parseBooleanParam('deleteAfterUpload', deleteAfterUploadParam)
 		: undefined;
+	const compressParam = url.searchParams.get('compress');
+
+	if (compressParam !== null && compressParam !== 'gzip') {
+		throw new SamplesUploadUriError(`--samplesUploadUri: "compress" must be gzip, got "${compressParam}"`);
+	}
 
 	// Most S3-compatible stores need path-style addressing and AWS does not, but
 	// some compatible stores do serve virtual-host style, so keep it overridable.
@@ -304,6 +312,7 @@ const parseS3Uri = (value: string, env: NodeJS.ProcessEnv): S3Config => {
 		}),
 		...(maxAttemptsParam && { maxAttempts: parseMaxAttemptsParam(maxAttemptsParam) }),
 		...(deleteAfterUpload !== undefined && { deleteAfterUpload }),
+		...(compressParam === 'gzip' && { compress: 'gzip' as const }),
 	};
 };
 
@@ -385,6 +394,7 @@ const describeS3Config = (config: S3Config): Record<string, unknown> => ({
 		? `env:${config.credentialsEnv.toUpperCase()}_*`
 		: 'sdk default chain',
 	deleteAfterUpload: config.deleteAfterUpload ?? true,
+	compress: config.compress ?? 'none',
 	...(config.maxAttempts && { maxAttempts: config.maxAttempts }),
 });
 

@@ -302,6 +302,8 @@ describe('ObserverService - summary and router uploads', () => {
 
 		expect(upload.key).toBe('rooms.example.org/room-1/call-1/call-summary-sfu-a.json');
 		expect(upload.contentType).toBe('application/json');
+		// Read by the dashboard's server with the SDK, which does not undo a Content-Encoding.
+		expect(upload.compressible).toBeUndefined();
 		expect(JSON.parse(String(upload.body))).toEqual({
 			callId: 'call-1',
 			roomId: 'room-1',
