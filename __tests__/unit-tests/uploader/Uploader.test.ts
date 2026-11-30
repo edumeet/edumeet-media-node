@@ -2,6 +2,7 @@ import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { access, mkdtemp, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { gunzipSync } from 'zlib';
 import { createUploader } from '../../../src/uploader/Uploader';
 import { S3Uploader } from '../../../src/uploader/S3Uploader';
 import { HttpUploader } from '../../../src/uploader/HttpUploader';
@@ -145,6 +146,77 @@ describe('S3Uploader - head', () => {
 		send.mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { $metadata: { httpStatusCode: 403 } }));
 
 		await expect(uploader.head('room/call/c.jsonl')).rejects.toThrow('Forbidden');
+	});
+});
+
+describe('S3Uploader - compress=gzip', () => {
+	const sourceFile = async (text: string) => {
+		const dir = await mkdtemp(join(tmpdir(), 'uploader-'));
+		const sourcePath = join(dir, 'client.jsonl');
+
+		await writeFile(sourcePath, text);
+
+		return sourcePath;
+	};
+
+	test('stores a compressible file gzip-compressed, with its size before compression', async () => {
+		const { send, client } = stubClient();
+		const text = '{"n":1}\n{"n":2}\n'.repeat(50);
+		const uploader = new S3Uploader(s3Config('s3://samples?compress=gzip'), client);
+
+		await uploader.upload({ key: 'room/call/client.jsonl', sourcePath: await sourceFile(text), contentType: 'application/x-ndjson', compressible: true });
+
+		const { Body, ContentEncoding, ContentType, Metadata } = lastCommand(send).input;
+
+		expect(ContentEncoding).toBe('gzip');
+		expect(ContentType).toBe('application/x-ndjson');
+		expect(Metadata).toEqual({ 'source-size': String(Buffer.byteLength(text)) });
+		expect(gunzipSync(Body as Buffer).toString()).toBe(text);
+		expect((Body as Buffer).length).toBeLessThan(Buffer.byteLength(text));
+	});
+
+	test('leaves what is not compressible as it is, such as call summaries', async () => {
+		const { send, client } = stubClient();
+		const uploader = new S3Uploader(s3Config('s3://samples?compress=gzip'), client);
+
+		await uploader.upload({ key: 'room/call/call-summary.json', body: '{"a":1}', contentType: 'application/json' });
+
+		const input = lastCommand(send).input;
+
+		expect(input.ContentEncoding).toBeUndefined();
+		expect(input.Metadata).toBeUndefined();
+		expect(input.Body).toBe('{"a":1}');
+	});
+
+	test('without the parameter nothing is compressed', async () => {
+		const { send, client } = stubClient();
+		const uploader = new S3Uploader(s3Config('s3://samples'), client);
+
+		await uploader.upload({ key: 'k.jsonl', sourcePath: await sourceFile('{"n":1}\n'), contentType: 'application/x-ndjson', compressible: true });
+
+		expect(lastCommand(send).input.ContentEncoding).toBeUndefined();
+		expect(lastCommand(send).input.Body?.toString()).toBe('{"n":1}\n');
+	});
+
+	test('head reports the size before compression, so a stored file is recognised', async () => {
+		const { send, client } = stubClient();
+		const uploader = new S3Uploader(s3Config('s3://samples?compress=gzip'), client);
+
+		send.mockResolvedValueOnce({ ContentLength: 41, Metadata: { 'source-size': '1600' } });
+		await expect(uploader.head('k.jsonl')).resolves.toEqual({ size: 1600 });
+
+		send.mockResolvedValueOnce({ ContentLength: 41, Metadata: { 'source-size': 'nonsense' } });
+		await expect(uploader.head('k.jsonl')).resolves.toEqual({ size: 41 });
+
+		send.mockResolvedValueOnce({ ContentLength: 41 });
+		await expect(uploader.head('k.jsonl')).resolves.toEqual({ size: 41 });
+	});
+
+	test('only gzip, and only for S3', () => {
+		expect(() => parseSamplesUploadUri('s3://samples?compress=brotli', EMPTY_ENV)).toThrow(/compress/);
+		expect(() => parseSamplesUploadUri('https://collector.example.com/x?compress=gzip', EMPTY_ENV)).toThrow(/unknown parameter/);
+		expect(s3Config('s3://samples?compress=gzip').compress).toBe('gzip');
+		expect(s3Config('s3://samples').compress).toBeUndefined();
 	});
 });
 

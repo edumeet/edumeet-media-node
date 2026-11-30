@@ -1,11 +1,16 @@
 import { Logger } from 'edumeet-common';
 import { readFile } from 'fs/promises';
+import { promisify } from 'util';
+import { gzip } from 'zlib';
 import { S3Config } from './samplesUploadUri';
 import { Uploader, UploadOptions } from './Uploader';
 
 import type { S3Client, S3ClientConfig } from '@aws-sdk/client-s3';
 
 const logger = new Logger('S3Uploader');
+
+// In the thread pool, not on the event loop that carries the media node's signalling.
+const gzipAsync = promisify(gzip);
 
 type S3Module = typeof import('@aws-sdk/client-s3');
 
@@ -29,6 +34,9 @@ export class S3Uploader implements Uploader {
 	};
 
 	public readonly deleteAfterUpload: boolean;
+
+	/** Store `compressible` uploads gzip-compressed (`?compress=gzip`). */
+	public readonly compress: boolean;
 
 	private readonly bucket: string;
 	private readonly keyPrefix?: string;
@@ -62,6 +70,7 @@ export class S3Uploader implements Uploader {
 		// An uploader only exists when one was explicitly configured, so staging
 		// files are transient by default and only kept when asked for.
 		this.deleteAfterUpload = config.deleteAfterUpload ?? true;
+		this.compress = config.compress === 'gzip';
 	}
 
 	/**
@@ -88,7 +97,7 @@ export class S3Uploader implements Uploader {
 		return this.sdk;
 	}
 
-	public async upload({ key, body, sourcePath, contentType }: UploadOptions): Promise<void> {
+	public async upload({ key, body, sourcePath, contentType, compressible }: UploadOptions): Promise<void> {
 		const targetKey = this.buildKey(key);
 
 		this.stats.ongoingUploads++;
@@ -101,12 +110,18 @@ export class S3Uploader implements Uploader {
 			}
 
 			const { client, PutObjectCommand } = await this.ensureSdk();
+			const raw = typeof payload === 'string' ? Buffer.from(payload) : payload;
 
+			// Compressed, it is the same object to a browser, which undoes the
+			// Content-Encoding by itself; the size before compression goes along, so
+			// `head()` can still say whether a file was uploaded.
 			await client.send(new PutObjectCommand({
 				Bucket: this.bucket,
 				Key: targetKey,
-				Body: payload,
 				ContentType: contentType,
+				...(this.compress && compressible
+					? { Body: await gzipAsync(raw), ContentEncoding: 'gzip', Metadata: { 'source-size': String(raw.length) } }
+					: { Body: payload }),
 			}));
 
 			logger.debug('upload() uploaded [key: %s]', targetKey);
@@ -124,7 +139,12 @@ export class S3Uploader implements Uploader {
 		const { client, HeadObjectCommand } = await this.ensureSdk();
 
 		try {
-			const { ContentLength } = await client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.buildKey(key) }));
+			const { ContentLength, Metadata } = await client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.buildKey(key) }));
+			const stored = Metadata?.['source-size'];
+			const sourceSize = stored === undefined ? NaN : Number(stored);
+
+			// Stored compressed: the size of what was compressed.
+			if (Number.isSafeInteger(sourceSize) && sourceSize >= 0) return { size: sourceSize };
 
 			return { size: ContentLength ?? 0 };
 		} catch (error) {

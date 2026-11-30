@@ -300,6 +300,7 @@ describe('describeSamplesUploadConfig', () => {
 			forcePathStyle: false,
 			credentials: 'sdk default chain',
 			deleteAfterUpload: true,
+			compress: 'none',
 		});
 	});
 });
