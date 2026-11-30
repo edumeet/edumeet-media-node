@@ -205,7 +205,7 @@ describe('PartedJsonlSink', () => {
 });
 
 /** The service with parts on, a sink it created, and the scope the observer would hand over. */
-const servicePartsFor = async (uploader: Uploader, partMinutes = 1) => {
+const servicePartsFor = async (uploader: Uploader, partMinutes = 5) => {
 	const directory = await mkdtemp(join(tmpdir(), 'observer-parts-'));
 	const service = new ObserverService({ samplesStorePath: directory, uploader, samplesPartMinutes: partMinutes });
 	let now = 1_700_000_000_000;
@@ -223,8 +223,8 @@ const servicePartsFor = async (uploader: Uploader, partMinutes = 1) => {
 describe('ObserverService - parts', () => {
 	test('--samplesPartMinutes: minutes to ms, nonsense means one file per client', () => {
 		expect(new ObserverService({ samplesStorePath: '/tmp/x', samplesPartMinutes: 5 }).options.partMs).toBe(300000);
-		expect(new ObserverService({ samplesStorePath: '/tmp/x', samplesPartMinutes: '2' }).options.partMs).toBe(120000);
-		for (const bad of [ 'x', 0, 0.5, -3, 2000, true, '' ]) {
+		expect(new ObserverService({ samplesStorePath: '/tmp/x', samplesPartMinutes: '15' }).options.partMs).toBe(900000);
+		for (const bad of [ 'x', 0, 0.5, 2, 4.9, -3, 2000, true, '' ]) {
 			expect(new ObserverService({ samplesStorePath: '/tmp/x', samplesPartMinutes: bad }).options.partMs).toBeUndefined();
 		}
 		expect(new ObserverService({ samplesStorePath: '/tmp/x' }).options.partMs).toBeUndefined();
@@ -235,7 +235,7 @@ describe('ObserverService - parts', () => {
 		const { sink, advance } = await servicePartsFor(uploader);
 
 		sink.write(sample(1));
-		advance(60_000);
+		advance(300_000);
 		sink.write(sample(2));
 
 		// The first part is out while the client is still there.
@@ -245,7 +245,7 @@ describe('ObserverService - parts', () => {
 
 		sink.end();
 		expect(await until(() => calls.length === 2)).toBe(true);
-		expect(calls[1].key).toBe('rooms.example.org/room-1/call-1/client-1~1700000060000.jsonl');
+		expect(calls[1].key).toBe('rooms.example.org/room-1/call-1/client-1~1700000300000.jsonl');
 	});
 
 	test('two parts of the same size are both stored', async () => {
@@ -253,7 +253,7 @@ describe('ObserverService - parts', () => {
 		const { sink, advance } = await servicePartsFor(uploader);
 
 		sink.write(sample(1));
-		advance(60_000);
+		advance(300_000);
 		sink.write(sample(2));
 		sink.end();
 
@@ -347,7 +347,7 @@ describe('ObserverService - parts', () => {
 		const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
 
 		try {
-			const svc = new ObserverService({ samplesStorePath: directory, uploader, samplesPartMinutes: 1 });
+			const svc = new ObserverService({ samplesStorePath: directory, uploader, samplesPartMinutes: 5 });
 			const live = (t: number) => ({
 				callId: 'call-1',
 				clientId: 'client-1',
@@ -357,9 +357,9 @@ describe('ObserverService - parts', () => {
 			});
 
 			svc.accept(live(now) as never);
-			now += 30_000;
+			now += 150_000;
 			svc.accept(live(now) as never);
-			now += 40_000;
+			now += 200_000;
 			svc.accept(live(now) as never);
 
 			expect(await until(() => calls.length === 1)).toBe(true);

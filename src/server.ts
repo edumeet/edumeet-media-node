@@ -76,7 +76,7 @@ const showUsage = () => {
 	logger.debug('  --samplesUploadUri <uri> (optional, default: none)');
 	logger.debug('    Upload observertc samples, e.g. "s3://bucket/prefix?region=eu-north-1".');
 	logger.debug('    Requires --samplesStorePath, otherwise it is ignored.\n\n');
-	logger.debug('  --samplesPartMinutes <minutes> (optional, default: none)');
+	logger.debug('  --samplesPartMinutes <minutes> (optional, 5 to 1440, default: none)');
 	logger.debug('    Cut each client\'s samples into parts of this length, each uploaded when finished,');
 	logger.debug('    as <clientId>~<start ms>.jsonl. Without it, one file per client, uploaded when the client leaves.\n\n');
 };

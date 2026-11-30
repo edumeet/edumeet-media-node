@@ -43,7 +43,7 @@ Without `--samplesPartMinutes`, a client's samples are one file, uploaded when t
 leaves. A meeting is not visible in storage while it runs, and a client that stays for
 hours keeps its whole file in the store path until then.
 
-With `--samplesPartMinutes <minutes>` (1 to 1440), the node starts a new file for a client
+With `--samplesPartMinutes <minutes>` (5 to 1440), the node starts a new file for a client
 whenever the current one is that old, between two samples. Each finished part is uploaded,
 and with `deleteAfterUpload`, removed, while the client is still there. Storage is then at
 most one part behind, and the store path holds at most one open part per client.

@@ -137,8 +137,12 @@ export type ObserverServiceInput = Omit<ObserverServiceOptions, 'samplesStorePat
 	samplesPartMinutes?: unknown;
 }
 
-/** Shortest and longest part. Shorter parts cost more uploads and objects; longer ones lag more. */
-const MIN_PART_MINUTES = 1;
+/**
+ * Shortest and longest part. Shorter parts cost more uploads and objects, and a
+ * reader joins at most 600 parts of a client (50 hours at 5 minutes); longer
+ * ones lag more.
+ */
+const MIN_PART_MINUTES = 5;
 const MAX_PART_MINUTES = 24 * 60;
 
 export type ObserverServiceEvents = Omit<ObserverEvents, 'observer-closed' | 'sample-rejected'>;
