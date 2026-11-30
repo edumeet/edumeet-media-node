@@ -580,6 +580,14 @@ export class ObserverService extends Observer {
 		const keyFor = (start: number) => `${prefix}/${file.callId}/${file.clientId}~${start}.jsonl`;
 		let targetKey = keyFor(startedAt);
 
+		// A part starts with a sample, so an empty one is what a full disk left. It
+		// holds no tenant and room either, so it would go to the wrong folder.
+		if (size === 0) {
+			logger.info('empty sample part removed [path: %s]', file.sourcePath);
+
+			return this.deleteUploadedFile(file.sourcePath, targetKey);
+		}
+
 		try {
 			let stored = await uploader.head?.(targetKey);
 

@@ -61,6 +61,9 @@ most one part behind, and the store path holds at most one open part per client.
   file: the file is removed and nothing is sent. An object of another size there belongs to
   another writer and is not overwritten: the part takes the next free start, at most 9 ms
   later.
+- After a failed write (a full disk), the next sample starts a new part. When that one fails
+  too, the node tries once a minute until a write goes through, and the samples in between are
+  lost. A part that stayed empty is removed, not uploaded.
 
 A short part costs more uploads and objects; a long one lags more. 5 to 15 minutes suits a
 dashboard that people look at while a meeting runs.
