@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, stat, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { basename, join } from 'path';
 import { ClientSample } from '@observertc/observer-js';
-import { PartedJsonlSink, SamplePart } from '../../src/PartedJsonlSink';
+import { PartedJsonlSink, RETRY_AFTER_FAILURES_MS, SamplePart } from '../../src/PartedJsonlSink';
 import { ObserverService } from '../../src/ObserverService';
 import { Uploader, UploadOptions } from '../../src/uploader/Uploader';
 
@@ -178,6 +178,103 @@ describe('PartedJsonlSink', () => {
 		expect((await readFile(parts[1].path, 'utf8')).trim()).toBe(JSON.stringify(sample(2)));
 	});
 
+	/** Fail the open part, as a full disk does, and wait until it is reported. */
+	const failPart = async (sink: PartedJsonlSink, parts: SamplePart[]) => {
+		const reported = parts.length;
+
+		// eslint-disable-next-line no-unused-vars
+		(sink as unknown as { stream: { destroy: (e: Error) => void } }).stream.destroy(new Error('ENOSPC'));
+		expect(await until(() => parts.length === reported + 1)).toBe(true);
+	};
+
+	/** Write one sample and wait until it is on disk. */
+	const writeThrough = async (sink: PartedJsonlSink, n: number) => {
+		expect(sink.write(sample(n))).toBe(true);
+
+		const { path } = (sink as unknown as { current: SamplePart }).current;
+
+		expect(await until(async () => (await exists(path)) && (await readFile(path, 'utf8')).includes(JSON.stringify(sample(n))))).toBe(true);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	};
+
+	test('after two failed parts in a row, one attempt a minute', async () => {
+		const { directory, sink, parts, advance } = await clockedSink(600_000);
+
+		sink.on('error', () => undefined);
+		sink.write(sample(1));
+		await failPart(sink, parts);
+		advance(10);
+		sink.write(sample(2));
+		await failPart(sink, parts);
+
+		const files = (await readdir(directory)).length;
+
+		for (let i = 0; i < 10; i++) {
+			expect(sink.write(sample(3))).toBe(false);
+			advance((RETRY_AFTER_FAILURES_MS / 10) - 1);
+		}
+		expect((await readdir(directory)).length).toBe(files);
+
+		advance(10);
+		sink.write(sample(4));
+		await failPart(sink, parts);
+		expect(sink.write(sample(5))).toBe(false);
+		expect(parts).toHaveLength(3);
+
+		advance(RETRY_AFTER_FAILURES_MS);
+		await writeThrough(sink, 6);
+		sink.end();
+		expect(await until(() => parts.length === 4)).toBe(true);
+	});
+
+	test('a write that goes through ends the wait: the next failure is retried at once again', async () => {
+		const { sink, parts, advance } = await clockedSink(600_000);
+
+		sink.on('error', () => undefined);
+		sink.write(sample(1));
+		await failPart(sink, parts);
+		await writeThrough(sink, 2);
+		await failPart(sink, parts);
+		advance(10);
+		await writeThrough(sink, 3);
+		sink.end();
+		expect(await until(() => parts.length === 3)).toBe(true);
+	});
+
+	test('a clock set back does not prolong the wait', async () => {
+		const { sink, parts, advance } = await clockedSink(600_000);
+
+		sink.on('error', () => undefined);
+		sink.write(sample(1));
+		await failPart(sink, parts);
+		advance(10);
+		sink.write(sample(2));
+		await failPart(sink, parts);
+		expect(sink.write(sample(3))).toBe(false);
+
+		advance(-3_600_000);
+		await writeThrough(sink, 4);
+		sink.end();
+	});
+
+	test('ending during the wait closes the sink', async () => {
+		const { sink, parts, advance } = await clockedSink(600_000);
+		let closed = false;
+
+		sink.on('error', () => undefined);
+		sink.on('close', () => { closed = true; });
+		sink.write(sample(1));
+		await failPart(sink, parts);
+		advance(10);
+		sink.write(sample(2));
+		await failPart(sink, parts);
+		sink.write(sample(3));
+		sink.end();
+
+		expect(await until(() => closed)).toBe(true);
+		expect(parts).toHaveLength(2);
+	});
+
 	test('a store directory that does not exist: errors, parts reported, and the sink still closes', async () => {
 		const directory = join(await mkdtemp(join(tmpdir(), 'parted-sink-')), 'missing');
 		const sink = new PartedJsonlSink({ directory, callId: 'call-1', clientId: 'client-1', partMs: 60_000 });
@@ -305,6 +402,29 @@ describe('ObserverService - parts', () => {
 		await new ObserverService({ samplesStorePath: directory, uploader, samplesPartMinutes: 5 }).prepareStore();
 
 		expect(calls.map((c) => c.key)).toEqual([ 'rooms.example.org/room-1/call-1/client-1~1700000000001.jsonl' ]);
+	});
+
+	test('an empty part is removed and not uploaded, live and left over', async () => {
+		const { uploader, calls } = rememberingUploader();
+		const { directory, sink } = await servicePartsFor(uploader);
+		const staged = join(directory, 'call-1__client-1__1700000000000.jsonl');
+
+		sink.on('error', () => undefined);
+		sink.write(sample(1));
+		// Before the file is even open, so nothing reaches it.
+		// eslint-disable-next-line no-unused-vars
+		(sink as unknown as { stream: { destroy: (e: Error) => void } }).stream.destroy(new Error('ENOSPC'));
+		await writeFile(staged, '');
+		sink.end();
+
+		expect(await until(async () => !await exists(staged))).toBe(true);
+		expect(calls).toEqual([]);
+
+		await writeFile(staged, '');
+		await new ObserverService({ samplesStorePath: directory, uploader, samplesPartMinutes: 5 }).prepareStore();
+
+		expect(await exists(staged)).toBe(false);
+		expect(calls).toEqual([]);
 	});
 
 	test('a part whose upload failed stays for the next start', async () => {

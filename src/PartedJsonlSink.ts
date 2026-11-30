@@ -26,6 +26,12 @@ export interface PartedJsonlSinkOptions {
 }
 
 /**
+ * How long a new part waits once two in a row have failed. Without it a full
+ * disk gets a file for every sample of every client.
+ */
+export const RETRY_AFTER_FAILURES_MS = 60 * 1000;
+
+/**
  * A client's samples as JSONL files of at most `partMs` each, instead of one
  * file for the whole session.
  *
@@ -54,6 +60,10 @@ export class PartedJsonlSink extends ClientSampleSink {
 	private pending = 0;
 	private ended = false;
 
+	// Failed parts since the last write that went through.
+	private failures = 0;
+	private failedAt = 0;
+
 	public constructor(options: PartedJsonlSinkOptions) {
 		super();
 		this.options = options;
@@ -68,18 +78,23 @@ export class PartedJsonlSink extends ClientSampleSink {
 	public write(sample: ClientSample): boolean {
 		if (this.ended) return false;
 
-		const now = this.options.now?.() ?? Date.now();
+		const now = this.now();
 		const stream = this.stream;
+		const open = stream !== undefined && !stream.destroyed;
+
+		if (!open && this.waitsAfterFailures(now)) return false;
 
 		// A part is cut between samples only, and never left empty. A part whose
 		// file failed (a full disk) is over: the next sample starts a new one.
-		if (!stream || stream.destroyed || (this.lines > 0 && now - (this.current?.startedAt ?? now) >= this.options.partMs)) {
+		if (!open || (this.lines > 0 && now - (this.current?.startedAt ?? now) >= this.options.partMs)) {
 			this.startPart(now);
 		}
 
 		this.lines++;
 
-		return this.stream!.write(`${JSON.stringify(sample)}\n`);
+		return this.stream!.write(`${JSON.stringify(sample)}\n`, (error) => {
+			if (!error) this.failures = 0;
+		});
 	}
 
 	public end(): void {
@@ -95,6 +110,17 @@ export class PartedJsonlSink extends ClientSampleSink {
 		if (stream && !stream.destroyed) stream.end();
 		// Nothing open: close now, or when the last part still finishing has.
 		else if (this.pending === 0) setImmediate(() => this.emit('close'));
+	}
+
+	private now(): number {
+		return this.options.now?.() ?? Date.now();
+	}
+
+	private waitsAfterFailures(now: number): boolean {
+		const since = now - this.failedAt;
+
+		// A clock set back must not hold the samples off for longer.
+		return this.failures > 1 && since >= 0 && since < RETRY_AFTER_FAILURES_MS;
 	}
 
 	private startPart(now: number): void {
@@ -126,7 +152,11 @@ export class PartedJsonlSink extends ClientSampleSink {
 				this.emit('close');
 			}
 		});
-		stream.on('error', (error) => this.emit('error', error));
+		stream.on('error', (error) => {
+			this.failures++;
+			this.failedAt = this.now();
+			this.emit('error', error);
+		});
 		stream.on('drain', () => this.emit('drain'));
 
 		this.lastStart = startedAt;
