@@ -17,6 +17,7 @@ import {
 	setObserverLogger,
 } from '@observertc/observer-js';
 import { Uploader } from './uploader/Uploader';
+import { PartedJsonlSink } from './PartedJsonlSink';
 import { randomUUID } from 'crypto';
 
 const logger = new Logger('ObserverService');
@@ -109,6 +110,13 @@ export type ObserverServiceOptions = {
 	 */
 	samplesStorePath?: string;
 
+	/**
+	 * Cut each client's samples into parts of this many ms, each uploaded when
+	 * it is finished (see `PartedJsonlSink`). Unset: one file per client,
+	 * uploaded when the client leaves.
+	 */
+	partMs?: number;
+
 	uploader?: Uploader;
 }
 
@@ -121,10 +129,17 @@ export type ObserverServiceOptions = {
  * take the node down at startup, so the constructor normalises it first;
  * `service.options` only ever exposes the narrowed form.
  */
-export type ObserverServiceInput = Omit<ObserverServiceOptions, 'samplesStorePath' | 'sfuId'> & {
+export type ObserverServiceInput = Omit<ObserverServiceOptions, 'samplesStorePath' | 'sfuId' | 'partMs'> & {
 	samplesStorePath?: unknown;
 	sfuId?: string;
+
+	/** `--samplesPartMinutes`, as minimist hands it over. */
+	samplesPartMinutes?: unknown;
 }
+
+/** Shortest and longest part. Shorter parts cost more uploads and objects; longer ones lag more. */
+const MIN_PART_MINUTES = 1;
+const MAX_PART_MINUTES = 24 * 60;
 
 export type ObserverServiceEvents = Omit<ObserverEvents, 'observer-closed' | 'sample-rejected'>;
 
@@ -155,16 +170,39 @@ export class ObserverService extends Observer {
 	}
 
 	/**
+	 * `--samplesPartMinutes` as ms, or `undefined` (one file per client). Like
+	 * the store path, a value that makes no sense is ignored with a warning.
+	 */
+	private static normalizePartMinutes(value: unknown): number | undefined {
+		if (value === undefined) return undefined;
+
+		const minutes = typeof value === 'number' ? value : Number(String(value).trim());
+
+		if (!Number.isFinite(minutes) || minutes < MIN_PART_MINUTES || minutes > MAX_PART_MINUTES) {
+			logger.warn(
+				'normalizePartMinutes() --samplesPartMinutes must be %d to %d, one file per client instead [value: %s]',
+				MIN_PART_MINUTES, MAX_PART_MINUTES, String(value)
+			);
+
+			return undefined;
+		}
+
+		return Math.round(minutes * 60 * 1000);
+	}
+
+	/**
 	 * The options the service actually runs on. This is a private copy: the
 	 * caller's object is never written to, so it stays safe to reuse.
 	 */
 	private static resolveOptions(input: ObserverServiceInput): ObserverServiceOptions {
+		const { samplesPartMinutes, ...rest } = input;
 		const samplesStorePath = ObserverService.normalizeStorePath(input.samplesStorePath);
+		const partMs = ObserverService.normalizePartMinutes(samplesPartMinutes);
 		const host = hostname()
 			.replace(/[^A-Za-z0-9.-]+/g, '-')
 			.slice(0, 40);
 		const sfuId = input.sfuId ?? `${host ? `${host}-` : ''}${randomUUID().substring(0, 8)}`;
-		const options: ObserverServiceOptions = { ...input, samplesStorePath, sfuId };
+		const options: ObserverServiceOptions = { ...rest, samplesStorePath, sfuId, ...(partMs && { partMs }) };
 
 		if (options.uploader && !samplesStorePath) {
 			logger.warn('resolveOptions() ignoring --samplesUploadUri, nothing to upload without --samplesStorePath');
@@ -196,7 +234,12 @@ export class ObserverService extends Observer {
 
 		this.options = options;
 
-		if (options.samplesStorePath) {
+		if (options.samplesStorePath && options.partMs) {
+			const { samplesStorePath: directory, partMs } = options;
+
+			this.config.createClientSink = ({ clientId, observedCall }) =>
+				new PartedJsonlSink({ directory, callId: observedCall.callId, clientId, partMs });
+		} else if (options.samplesStorePath) {
 			this.config.createClientSink = createJsonlFileSinkFactory({
 				directory: options.samplesStorePath,
 				getFileName: ({ callId, clientId }) => `${callId}__${clientId}__${Date.now()}.jsonl`,
@@ -207,9 +250,10 @@ export class ObserverService extends Observer {
 
 		if (options.samplesStorePath && options.uploader) {
 			logger.info(
-				'observertc sample collection enabled [storePath: %s, deleteAfterUpload: %s]',
+				'observertc sample collection enabled [storePath: %s, deleteAfterUpload: %s, partMinutes: %s]',
 				options.samplesStorePath,
-				String(options.uploader.deleteAfterUpload)
+				String(options.uploader.deleteAfterUpload),
+				options.partMs ? String(options.partMs / 60000) : 'off'
 			);
 		} else if (options.samplesStorePath) {
 			logger.info(
@@ -273,7 +317,7 @@ export class ObserverService extends Observer {
 
 			if (!match) continue;
 
-			const [ , callId, clientId ] = match;
+			const [ , callId, clientId, created ] = match;
 			const sourcePath = join(samplesStorePath, name);
 
 			await this.uploadClientFile(uploader, {
@@ -282,6 +326,8 @@ export class ObserverService extends Observer {
 				clientId,
 				sourcePath,
 				leftover: true,
+				// With parts on, a staged file is a part, named by its start like the live ones.
+				...(this.options.partMs && created && { partStartedAt: Number(created) }),
 			});
 		}
 	}
@@ -408,6 +454,29 @@ export class ObserverService extends Observer {
 	 * client has left and nothing more will be written.
 	 */
 	private handleClientSinkCreated = ({ sink, observedCall, observedClient }: EventScope<'client-sink-created'>): void => {
+		// Parts: each one as soon as it is finished, under a key of its own.
+		if (sink instanceof PartedJsonlSink) {
+			sink.onPart(async ({ path, startedAt }) => {
+				const { uploader } = this.options;
+
+				if (!uploader) return;
+
+				const call = observedCall as ObservedCall<ObservedCallAppData>;
+				const sampleAttachments = observedClient.attachments as Record<string, unknown> | undefined;
+
+				await this.uploadClientFile(uploader, {
+					tenantFqdn: call.appData?.tenantFqdn ?? sampleAttachments?.['tenantFqdn'],
+					roomId: call.appData?.roomId ?? sampleAttachments?.['roomId'],
+					callId: call.callId,
+					clientId: observedClient.clientId,
+					sourcePath: path,
+					partStartedAt: startedAt,
+				});
+			});
+
+			return;
+		}
+
 		const sourcePath = sink instanceof JsonlFileSink ? sink.path : undefined;
 
 		if (!sourcePath) return;
@@ -438,7 +507,7 @@ export class ObserverService extends Observer {
 	 */
 	private async uploadClientFile(
 		uploader: Uploader,
-		file: RoomLabels & { callId: string, clientId: string, sourcePath: string, leftover?: boolean },
+		file: RoomLabels & { callId: string, clientId: string, sourcePath: string, leftover?: boolean, partStartedAt?: number },
 	): Promise<void> {
 		const stats = await stat(file.sourcePath).catch(() => undefined);
 
@@ -449,6 +518,9 @@ export class ObserverService extends Observer {
 		}
 
 		const prefix = roomPrefix(file);
+
+		if (file.partStartedAt !== undefined) return this.uploadPart(uploader, file, prefix, stats.size, file.partStartedAt);
+
 		let targetKey = `${prefix}/${file.callId}/${file.clientId}.jsonl`;
 
 		try {
@@ -481,6 +553,71 @@ export class ObserverService extends Observer {
 			if (uploader.deleteAfterUpload) await this.deleteUploadedFile(file.sourcePath, targetKey);
 		} catch (error) {
 			logger.error({ err: error }, 'uploadClientFile() upload failed [key: %s]', targetKey);
+		}
+	}
+
+	/**
+	 * One part of a client's samples, under its own key: `<clientId>~<start>.jsonl`.
+	 *
+	 * Never through the "key taken" rule above, which takes an object of the
+	 * same size for this file: two parts can have the same size, and that rule
+	 * would delete the second unsent. Here an object of the same size at this
+	 * part's own key is this part, uploaded by a process that stopped before it
+	 * could delete the file. An object of another size there belongs to some
+	 * other writer and is never overwritten: the part takes the next free start.
+	 */
+	private async uploadPart(
+		uploader: Uploader,
+		file: { callId: string, clientId: string, sourcePath: string, leftover?: boolean },
+		prefix: string,
+		size: number,
+		startedAt: number,
+	): Promise<void> {
+		const keyFor = (start: number) => `${prefix}/${file.callId}/${file.clientId}~${start}.jsonl`;
+		let targetKey = keyFor(startedAt);
+
+		try {
+			let stored = await uploader.head?.(targetKey);
+
+			if (stored?.size === size) {
+				logger.info('sample part already uploaded [key: %s] from %s', targetKey, file.sourcePath);
+
+				if (uploader.deleteAfterUpload) await this.deleteUploadedFile(file.sourcePath, targetKey);
+
+				return;
+			}
+
+			for (let next = 1; stored && next <= 9; next++) {
+				targetKey = keyFor(startedAt + next);
+				stored = await uploader.head?.(targetKey);
+
+				// This part, uploaded here by a process that had found its own key taken too.
+				if (stored?.size === size) {
+					logger.info('sample part already uploaded [key: %s] from %s', targetKey, file.sourcePath);
+
+					if (uploader.deleteAfterUpload) await this.deleteUploadedFile(file.sourcePath, targetKey);
+
+					return;
+				}
+			}
+
+			if (stored) {
+				logger.error('uploadPart() no free key near %s, the part stays in the store [path: %s]', keyFor(startedAt), file.sourcePath);
+
+				return;
+			}
+
+			await uploader.upload({ key: targetKey, sourcePath: file.sourcePath, contentType: 'application/x-ndjson' });
+
+			logger.info(
+				'%s uploaded [key: %s, bytes: %d] from %s, deletedAfterUpload: %s',
+				file.leftover ? 'leftover sample part' : 'sample part',
+				targetKey, size, file.sourcePath, String(uploader.deleteAfterUpload)
+			);
+
+			if (uploader.deleteAfterUpload) await this.deleteUploadedFile(file.sourcePath, targetKey);
+		} catch (error) {
+			logger.error({ err: error }, 'uploadPart() upload failed [key: %s]', targetKey);
 		}
 	}
 

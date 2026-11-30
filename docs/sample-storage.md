@@ -20,6 +20,7 @@ The media node collects samples only when `--samplesStorePath` is set. Uploading
 | --- | --- |
 | `--samplesStorePath <path>` | Local directory for the per-client JSONL files. |
 | `--samplesUploadUri <uri>` | Upload destination for all artifacts. |
+| `--samplesPartMinutes <minutes>` | Cut each client's samples into parts of this length, each uploaded when it is finished. Off by default. See [Parts](#parts). |
 
 | `samplesStorePath` | `samplesUploadUri` | Behaviour |
 | --- | --- | --- |
@@ -35,6 +36,42 @@ per-client to upload. An upload URI given without a store path is discarded with
 The node does not invent a temporary directory for you. It cannot know what the host or pod can
 spare, and a read-only root filesystem or an ephemeral-storage limit would turn that guess into a
 crash or an eviction.
+
+### Parts
+
+Without `--samplesPartMinutes`, a client's samples are one file, uploaded when the client
+leaves. A meeting is not visible in storage while it runs, and a client that stays for
+hours keeps its whole file in the store path until then.
+
+With `--samplesPartMinutes <minutes>` (1 to 1440), the node starts a new file for a client
+whenever the current one is that old, between two samples. Each finished part is uploaded,
+and with `deleteAfterUpload`, removed, while the client is still there. Storage is then at
+most one part behind, and the store path holds at most one open part per client.
+
+- Every part has a key of its own, from its start in ms: `<clientId>~<start>.jsonl`, the first
+  part included. Read a client by listing `<clientId>.jsonl` and `<clientId>~*.jsonl` and
+  joining them in the order of their start. The edumeet stats dashboard does this from
+  [edumeet-stats-dashboard#13](https://github.com/edumeet/edumeet-stats-dashboard/pull/13) on.
+  Deploy such a reader before turning parts on, or each part looks like a client of its own.
+- Every part begins with a whole sample, and every sample carries the tenant and room, so a
+  part left in the store path by a crash is uploaded at the next start under the right folder,
+  as a part.
+- A part is never taken for another one of the same size. An object of the same size at the
+  part's own key is that part, uploaded by a process that stopped before it could delete the
+  file: the file is removed and nothing is sent. An object of another size there belongs to
+  another writer and is not overwritten: the part takes the next free start, at most 9 ms
+  later.
+
+A short part costs more uploads and objects; a long one lags more. 5 to 15 minutes suits a
+dashboard that people look at while a meeting runs.
+
+A part whose upload failed stays in the store path and is retried at the next start only,
+like a whole file. So the store path holds one part per client only while uploads work.
+
+**Before turning parts off, or going back to an image without them, empty the store path**
+(let the node upload what is there, then stop it). Without parts, the node takes an object
+of the same size at `<clientId>.jsonl` for the file it is about to send, and could delete a
+leftover part that was never uploaded.
 
 ### Retention
 
