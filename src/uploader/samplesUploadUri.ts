@@ -133,6 +133,11 @@ const parseEndpointParam = (value: string): string => {
 		throw new SamplesUploadUriError('--samplesUploadUri: "endpoint" must be an http(s) URL');
 	}
 
+	// Neither belongs to an S3 endpoint, and both would be logged with it.
+	if (endpoint.search || endpoint.hash) {
+		throw new SamplesUploadUriError('--samplesUploadUri: "endpoint" must not have a query string or a fragment');
+	}
+
 	return value;
 };
 
@@ -227,9 +232,17 @@ const assertNoFragment = (url: URL): void => {
 const assertKnownParams = (url: URL, allowed: string[]): void => {
 	const unknown = [ ...url.searchParams.keys() ].filter((key) => !allowed.includes(key));
 
-	if (unknown.length === 0) return;
+	if (unknown.length > 0) {
+		throw new SamplesUploadUriError(`--samplesUploadUri: unknown parameter(s) ${unknown.join(', ')}. Supported: ${allowed.join(', ')}`);
+	}
 
-	throw new SamplesUploadUriError(`--samplesUploadUri: unknown parameter(s) ${unknown.join(', ')}. Supported: ${allowed.join(', ')}`);
+	// Only the first of a repeated parameter would be read and checked, so the
+	// rest would be dropped without a word.
+	const repeated = allowed.filter((key) => url.searchParams.getAll(key).length > 1);
+
+	if (repeated.length > 0) {
+		throw new SamplesUploadUriError(`--samplesUploadUri: parameter(s) given more than once: ${repeated.join(', ')}`);
+	}
 };
 
 const normalizeS3Input = (value: string): string => {

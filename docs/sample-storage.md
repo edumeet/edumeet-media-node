@@ -118,7 +118,7 @@ s3://<bucket>[/<keyPrefix>][?<param>=<value>&...]
 
 | Parameter | Default | Notes |
 | --- | --- | --- |
-| `endpoint` | AWS endpoint | Custom S3-compatible endpoint URL. Must be `http://` or `https://`, without embedded credentials. |
+| `endpoint` | AWS endpoint | Custom S3-compatible endpoint URL. Must be `http://` or `https://`, without embedded credentials, query string or fragment. |
 | `region` | `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1` when an endpoint is set | Region passed to the SDK. |
 | `pathStyle` | `true` when `endpoint` is set, otherwise `false` | Path-style vs virtual-host-style addressing. MinIO needs path-style. |
 | `credentialsEnv` | none | Reads `<PREFIX>_ACCESS_KEY_ID` and `<PREFIX>_SECRET_ACCESS_KEY`, plus optional `<PREFIX>_SESSION_TOKEN`. |
@@ -139,7 +139,8 @@ http[s]://<host>[:<port>][/<basePath>][?<param>=<value>&...]
 | `deleteAfterUpload` | `true` | Delete the staged JSONL file after a successful upload. |
 
 Unknown parameters are rejected per scheme, so a typo like `?regoin=eu-north-1` is reported rather
-than silently ignored. A URI fragment is rejected for the same reason: a fragment is never sent in
+than silently ignored. A parameter given more than once is rejected too, since only one of the
+values could apply. A URI fragment is rejected for the same reason: a fragment is never sent in
 an HTTP request, so a base like `https://collector.example.com/observertc#prod` would quietly POST
 to `/observertc` instead of where it appears to point.
 
