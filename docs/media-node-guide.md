@@ -37,3 +37,7 @@ $ LOG_LEVEL=debug MEDIA_SECRET=<secret-shared-with-room-server> yarn start --ip 
 ```
 ### Docker
 https://github.com/edumeet/edumeet-docker has guidelines for running eduMEET as Docker containers.
+
+Set `LOG_LEVEL=debug` in the container environment for media-node debug logs.
+The entrypoint does not override `DEBUG`, so an explicitly supplied value can
+control libraries that use the `debug` package.
