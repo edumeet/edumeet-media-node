@@ -104,7 +104,11 @@ describe('parseSamplesUploadUri - endpoint and path style', () => {
 		's3://bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host#fragment',
 		's3://bad%20bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host',
 		'bucket//https://alice:private-value@host',
-	])('does not expose endpoint credentials in validation errors', (uri) => {
+		'ftp://alice:private-value@host/dir',
+		'minio://alice:private-value@host/bucket',
+		'https://alice:private-value@ho st/observertc',
+		'http://alice:private-value@[bad/observertc',
+	])('does not expose credentials in validation errors: %s', (uri) => {
 		try {
 			parseSamplesUploadUri(uri, EMPTY_ENV);
 			throw new Error('Expected invalid URI to be rejected');
@@ -112,6 +116,28 @@ describe('parseSamplesUploadUri - endpoint and path style', () => {
 			expect(error).toBeInstanceOf(SamplesUploadUriError);
 			expect((error as Error).message).not.toMatch(/alice|private-value/i);
 		}
+	});
+
+	test.each([
+		'https://s3.example.com/?token=private-value',
+		'https://s3.example.com?region=private-value',
+		'https://s3.example.com/#private-value',
+	])('rejects an endpoint with a query string or fragment without exposing it: %s', (endpoint) => {
+		const uri = `s3://bucket?endpoint=${encodeURIComponent(endpoint)}`;
+
+		try {
+			parseSamplesUploadUri(uri, EMPTY_ENV);
+			throw new Error('Expected endpoint to be rejected');
+		} catch (error) {
+			expect(error).toBeInstanceOf(SamplesUploadUriError);
+			expect((error as Error).message).toMatch(/must not have a query string or a fragment/);
+			expect((error as Error).message).not.toContain('private-value');
+		}
+	});
+
+	test('accepts an endpoint with a port and a path', () => {
+		expect(parseSamplesUploadUri('s3://bucket?endpoint=http://minio.ns.svc:9000/s3/', EMPTY_ENV))
+			.toMatchObject({ endpoint: 'http://minio.ns.svc:9000/s3/' });
 	});
 
 	test('rejects a non-boolean pathStyle', () => {
@@ -183,6 +209,20 @@ describe('parseSamplesUploadUri - rejections', () => {
 	test('rejects unsupported schemes by name', () => {
 		expect(() => parseSamplesUploadUri('ftp://host/dir', EMPTY_ENV)).toThrow(/unsupported scheme "ftp:\/\/"/);
 		expect(() => parseSamplesUploadUri('gs://bucket', EMPTY_ENV)).toThrow(/unsupported scheme "gs:\/\/"/);
+	});
+
+	test.each([
+		[ 's3://bucket?endpoint=https://a.example&endpoint=https://alice:private-value@b.example', 'endpoint' ],
+		[ 's3://bucket?region=eu-north-1&maxAttempts=2&region=eu-west-1&maxAttempts=3', 'region, maxAttempts' ],
+		[ 'https://collector.example.com/in?credentialsEnv=A&credentialsEnv=B', 'credentialsEnv' ],
+	])('rejects a parameter given more than once: %s', (uri, names) => {
+		try {
+			parseSamplesUploadUri(uri, EMPTY_ENV);
+			throw new Error('Expected repeated parameter to be rejected');
+		} catch (error) {
+			expect(error).toBeInstanceOf(SamplesUploadUriError);
+			expect((error as Error).message).toBe(`--samplesUploadUri: parameter(s) given more than once: ${names}`);
+		}
 	});
 
 	test('rejects unknown parameters', () => {
