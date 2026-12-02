@@ -1,4 +1,5 @@
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { Logger } from 'edumeet-common';
 import { access, mkdtemp, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -58,6 +59,20 @@ describe('createUploader', () => {
 		expect(createUploader('s3://bucket?regoin=eu-north-1')).toBeUndefined();
 		expect(createUploader('my-bucket//http://minio:9000')).toBeUndefined();
 		expect(createUploader('s3://key:secret@bucket')).toBeUndefined();
+	});
+
+	test('disables uploads and logs a credential-free warning for endpoint userinfo', () => {
+		const warn = jest.fn();
+		const spy = jest.spyOn(Logger.prototype, 'warn', 'get').mockReturnValue(warn);
+
+		try {
+			expect(createUploader('s3://bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host')).toBeUndefined();
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(warn.mock.calls[0][1]).toMatch(/credentials must not be embedded/);
+			expect(JSON.stringify(warn.mock.calls)).not.toMatch(/alice|private-value/i);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 
 	test('builds an S3Uploader for a valid value', () => {

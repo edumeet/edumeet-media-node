@@ -56,11 +56,12 @@ most one part behind, and the store path holds at most one open part per client.
 - Every part begins with a whole sample, and every sample carries the tenant and room, so a
   part left in the store path by a crash is uploaded at the next start under the right folder,
   as a part.
-- A part is never taken for another one of the same size. An object of the same size at the
-  part's own key is that part, uploaded by a process that stopped before it could delete the
-  file: the file is removed and nothing is sent. An object of another size there belongs to
-  another writer and is not overwritten: the part takes the next free start, at most 9 ms
-  later.
+- Over S3, parts at different keys are not treated as duplicates merely because their sizes match. An
+  object of the same size at the part's own key is assumed to be that part, uploaded before
+  the file could be deleted; contents are not compared, so a different same-size object at that
+  key can be mistaken for it. Nothing is sent and the file is removed if `deleteAfterUpload` is
+  enabled. An object of another size there is not overwritten: the part checks starts up to 9 ms
+  later for a same-size object or a free key. The same assumption applies to those checked keys.
 - After a failed write (a full disk), the next sample starts a new part. When that one fails
   too, the node tries once a minute until a write goes through, and the samples in between are
   lost. A part that stayed empty is removed, not uploaded.

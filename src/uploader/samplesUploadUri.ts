@@ -22,7 +22,7 @@
  *   credentialsEnv Name prefix of the env vars holding static credentials, e.g.
  *                  `MINIO` reads MINIO_ACCESS_KEY_ID / MINIO_SECRET_ACCESS_KEY
  *                  and optionally MINIO_SESSION_TOKEN.
- *   maxAttempts    SDK retry attempts per request (>= 1).
+ *   maxAttempts    Maximum SDK request attempts, including the first (>= 1).
  *   deleteAfterUpload Delete staged per-client JSONL files after successful upload.
  *
  * http(s):// format:
@@ -124,11 +124,13 @@ const parseEndpointParam = (value: string): string => {
 	try {
 		endpoint = new URL(value);
 	} catch {
-		throw new SamplesUploadUriError(`--samplesUploadUri: "endpoint" is not a valid URL: "${value}"`);
+		throw new SamplesUploadUriError('--samplesUploadUri: "endpoint" is not a valid URL');
 	}
 
+	assertNoUserInfo(endpoint);
+
 	if (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') {
-		throw new SamplesUploadUriError(`--samplesUploadUri: "endpoint" must be an http(s) URL, got "${value}"`);
+		throw new SamplesUploadUriError('--samplesUploadUri: "endpoint" must be an http(s) URL');
 	}
 
 	return value;
@@ -214,11 +216,11 @@ const assertNoUserInfo = (url: URL): void => {
  * a base of `https://host/path#frag` the appended key becomes part of the
  * fragment and the POST lands on `/path` — so say so instead of guessing.
  */
-const assertNoFragment = (url: URL, value: string): void => {
+const assertNoFragment = (url: URL): void => {
 	if (!url.hash) return;
 
 	throw new SamplesUploadUriError(
-		`--samplesUploadUri: a URI fragment ("${url.hash}") is not supported, it is never sent in a request: "${value}"`
+		'--samplesUploadUri: a URI fragment is not supported, it is never sent in a request'
 	);
 };
 
@@ -236,11 +238,9 @@ const normalizeS3Input = (value: string): string => {
 	// The former `bucket//endpoint` shorthand. Reject it loudly rather than
 	// silently reinterpreting it as a bucket followed by an empty path segment.
 	if (value.includes('//')) {
-		const [ bucket, ...rest ] = value.split('//');
-
 		throw new SamplesUploadUriError(
 			'--samplesUploadUri: the "bucket//endpoint" form is no longer supported. ' +
-			`Use "s3://${bucket}?endpoint=${rest.join('//')}" instead.`
+			'Use "s3://<bucket>?endpoint=<http(s) URL>" instead.'
 		);
 	}
 
@@ -255,11 +255,11 @@ const parseS3Uri = (value: string, env: NodeJS.ProcessEnv): S3Config => {
 	try {
 		url = new URL(normalized);
 	} catch {
-		throw new SamplesUploadUriError(`--samplesUploadUri: not a valid URI: "${value}"`);
+		throw new SamplesUploadUriError('--samplesUploadUri: not a valid URI');
 	}
 
 	assertNoUserInfo(url);
-	assertNoFragment(url, value);
+	assertNoFragment(url);
 	assertKnownParams(url, S3_PARAMS);
 
 	const bucket = url.hostname;
@@ -326,7 +326,7 @@ const parseHttpUri = (value: string, env: NodeJS.ProcessEnv): HttpConfig => {
 	}
 
 	assertNoUserInfo(url);
-	assertNoFragment(url, value);
+	assertNoFragment(url);
 	assertKnownParams(url, HTTP_PARAMS);
 
 	const credentialsEnv = url.searchParams.get('credentialsEnv') ?? undefined;

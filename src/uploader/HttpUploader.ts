@@ -88,7 +88,7 @@ export class HttpUploader implements Uploader {
 		}
 	}
 
-	/** One logical upload, retried up to `maxAttempts` times. */
+	/** One logical upload, with at most `maxAttempts` requests including the first. */
 	private async post(target: string, payload: NonNullable<UploadOptions['body']>, contentType: string): Promise<void> {
 		let lastError: Error | undefined;
 

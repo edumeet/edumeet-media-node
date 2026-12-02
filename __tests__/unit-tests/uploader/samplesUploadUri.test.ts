@@ -78,6 +78,42 @@ describe('parseSamplesUploadUri - endpoint and path style', () => {
 		expect(() => parseSamplesUploadUri('s3://bucket?endpoint=ftp://example.com', EMPTY_ENV)).toThrow(SamplesUploadUriError);
 	});
 
+	test.each([
+		'https://alice:private-value@s3.example.com',
+		'http://alice@s3.example.com',
+		'http://:private-value@s3.example.com',
+		'https://al%69ce:private-value@s3.example.com',
+		'ftp://alice:private-value@s3.example.com',
+	])('rejects endpoint userinfo without exposing it: %s', (endpoint) => {
+		const uri = `s3://bucket?endpoint=${encodeURIComponent(endpoint)}`;
+
+		expect(() => parseSamplesUploadUri(uri, EMPTY_ENV)).toThrow(/credentials must not be embedded/);
+		try {
+			parseSamplesUploadUri(uri, EMPTY_ENV);
+			throw new Error('Expected credentials to be rejected');
+		} catch (error) {
+			expect(error).toBeInstanceOf(SamplesUploadUriError);
+			expect((error as Error).message).not.toContain('private-value');
+			expect((error as Error).message).not.toContain('alice');
+		}
+	});
+
+	test.each([
+		's3://bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40',
+		's3://bucket?endpoint=mailto%3Aalice%3Aprivate-value%40host',
+		's3://bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host#fragment',
+		's3://bad%20bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host',
+		'bucket//https://alice:private-value@host',
+	])('does not expose endpoint credentials in validation errors', (uri) => {
+		try {
+			parseSamplesUploadUri(uri, EMPTY_ENV);
+			throw new Error('Expected invalid URI to be rejected');
+		} catch (error) {
+			expect(error).toBeInstanceOf(SamplesUploadUriError);
+			expect((error as Error).message).not.toMatch(/alice|private-value/i);
+		}
+	});
+
 	test('rejects a non-boolean pathStyle', () => {
 		expect(() => parseSamplesUploadUri('s3://bucket?pathStyle=maybe', EMPTY_ENV)).toThrow(/must be a boolean/);
 	});
@@ -141,7 +177,7 @@ describe('parseSamplesUploadUri - rejections', () => {
 
 	test('rejects the legacy bucket//endpoint form with a migration hint', () => {
 		expect(() => parseSamplesUploadUri('my-bucket//http://minio.ns.svc:9000', EMPTY_ENV))
-			.toThrow('--samplesUploadUri: the "bucket//endpoint" form is no longer supported. Use "s3://my-bucket?endpoint=http://minio.ns.svc:9000" instead.');
+			.toThrow('--samplesUploadUri: the "bucket//endpoint" form is no longer supported. Use "s3://<bucket>?endpoint=<http(s) URL>" instead.');
 	});
 
 	test('rejects unsupported schemes by name', () => {
