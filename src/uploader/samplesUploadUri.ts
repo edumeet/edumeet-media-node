@@ -322,7 +322,7 @@ const parseHttpUri = (value: string, env: NodeJS.ProcessEnv): HttpConfig => {
 	try {
 		url = new URL(value);
 	} catch {
-		throw new SamplesUploadUriError(`--samplesUploadUri: not a valid URI: "${value}"`);
+		throw new SamplesUploadUriError('--samplesUploadUri: not a valid URI');
 	}
 
 	assertNoUserInfo(url);
@@ -379,7 +379,7 @@ export const parseSamplesUploadUri = (raw: string, env: NodeJS.ProcessEnv = proc
 			return parseHttpUri(value, env);
 
 		default:
-			throw new SamplesUploadUriError(`--samplesUploadUri: unsupported scheme "${scheme}://", got "${value}". Supported: s3://, http://, https://`);
+			throw new SamplesUploadUriError(`--samplesUploadUri: unsupported scheme "${scheme}://". Supported: s3://, http://, https://`);
 	}
 };
 

@@ -104,7 +104,11 @@ describe('parseSamplesUploadUri - endpoint and path style', () => {
 		's3://bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host#fragment',
 		's3://bad%20bucket?endpoint=https%3A%2F%2Falice%3Aprivate-value%40host',
 		'bucket//https://alice:private-value@host',
-	])('does not expose endpoint credentials in validation errors', (uri) => {
+		'ftp://alice:private-value@host/dir',
+		'minio://alice:private-value@host/bucket',
+		'https://alice:private-value@ho st/observertc',
+		'http://alice:private-value@[bad/observertc',
+	])('does not expose credentials in validation errors: %s', (uri) => {
 		try {
 			parseSamplesUploadUri(uri, EMPTY_ENV);
 			throw new Error('Expected invalid URI to be rejected');
