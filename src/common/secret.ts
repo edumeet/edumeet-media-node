@@ -12,3 +12,12 @@ export const mediaSecret = (arg: unknown, env: NodeJS.ProcessEnv = process.env):
 // secret into a node that has none.
 export const isRoomServerSecret = (presented: unknown, secret: string | undefined): boolean =>
 	typeof secret === 'string' && secret !== '' && typeof presented === 'string' && presented === secret;
+
+// The secret a connection presents. A room server sends it in the handshake body (`auth`) or,
+// before it learned that, in the query of the address, which a proxy in front of the media node
+// would log. Both are read; the body wins when it has one.
+export const presentedSecret = (handshake: { auth?: Record<string, unknown>, query?: Record<string, unknown> }): unknown => {
+	const inBody = handshake.auth?.secret;
+
+	return typeof inBody === 'string' && inBody !== '' ? inBody : handshake.query?.secret;
+};
