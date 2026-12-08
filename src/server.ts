@@ -1,7 +1,7 @@
 process.title = 'edumeet-media-node';
 
 import minimist from 'minimist';
-import { isRoomServerSecret, mediaSecret } from './common/secret';
+import { isRoomServerSecret, mediaSecret, presentedSecret } from './common/secret';
 import fs from 'fs';
 import os from 'os';
 import https from 'https';
@@ -248,9 +248,7 @@ export const cancelDrain = () => {
 	socketServer.on('connection', (socket) => {
 		logger.info({ socketId: socket.id }, 'socket connection');
 
-		const { secret: connectionSecret } = socket.handshake.query;
-
-		if (!isRoomServerSecret(connectionSecret, secret)) {
+		if (!isRoomServerSecret(presentedSecret(socket.handshake), secret)) {
 			logger.error({ socketId: socket.id }, 'invalid secret');
 
 			return socket.disconnect(true);
