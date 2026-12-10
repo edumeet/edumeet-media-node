@@ -236,6 +236,11 @@ key space or escaping the configured HTTP base path.
   per-client file is sent as a stream, and its request fails after 30 seconds without progress. Other
   `4xx` responses fail immediately, since retrying a rejected request will not help. A per-client file
   does not follow redirects: point the URI at the address that takes the upload.
+- A collector may refuse a per-client file before it has read all of it (`401`, `413`); the media node
+  then takes the refusal as given, also when the collector closes the connection while the file is
+  still being sent. If the collector resets the connection before its answer has arrived, the media
+  node sees only a network error and tries again. A collector that refuses early should send its
+  answer and then read and discard the rest of the request, or close its side gracefully, as nginx does.
 - S3 delegates retries of in-memory bodies to the AWS SDK. A per-client file is sent as a stream, which
   the SDK cannot send twice, so the media node retries it itself: up to `maxAttempts` attempts (three
   by default), on network errors, `429` and `5xx`, each from the start of the file. Every S3 request
