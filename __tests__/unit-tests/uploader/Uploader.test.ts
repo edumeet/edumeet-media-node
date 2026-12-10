@@ -1,8 +1,11 @@
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { Logger } from 'edumeet-common';
-import { access, mkdtemp, writeFile } from 'fs/promises';
+import { access, mkdtemp, readdir, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { createServer } from 'http';
+import { AddressInfo } from 'net';
+import { Readable } from 'stream';
 import { gunzipSync } from 'zlib';
 import { createUploader } from '../../../src/uploader/Uploader';
 import { S3Uploader } from '../../../src/uploader/S3Uploader';
@@ -38,13 +41,62 @@ const stubFetch = (...responses: Partial<Response>[]) => {
 	return impl as unknown as jest.MockedFunction<typeof fetch>;
 };
 
+/** The bytes a streamed body carried, read while the upload was running (the uploader closes the stream after). */
+const streamed = new WeakMap<object, Buffer>();
+
+const readStream = async (stream: Readable): Promise<Buffer> => {
+	const chunks: Buffer[] = [];
+
+	for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+
+	return Buffer.concat(chunks);
+};
+
 const stubClient = () => {
-	const send = jest.fn().mockResolvedValue({});
+	const send = jest.fn().mockImplementation(async (command: PutObjectCommand) => {
+		const body = command.input?.Body;
+
+		if (body instanceof Readable) streamed.set(command, await readStream(body));
+
+		return {};
+	});
 
 	return { send, client: { send } as unknown as S3Client };
 };
 
 const lastCommand = (send: jest.Mock): PutObjectCommand => send.mock.calls[send.mock.calls.length - 1][0];
+
+/** What the last command sent: a streamed file as its bytes, anything else as given. */
+const sentBody = (send: jest.Mock): unknown => {
+	const command = lastCommand(send);
+
+	return streamed.get(command) ?? command.input.Body;
+};
+
+type Received = { url?: string, headers: Record<string, string | string[] | undefined>, body: string };
+
+/** A local collector that answers with `statuses` in turn (then 200), and keeps what it received. */
+const collector = async (...statuses: number[]) => {
+	const received: Received[] = [];
+	const server = createServer((request, response) => {
+		const chunks: Buffer[] = [];
+
+		request.on('data', (chunk: Buffer) => chunks.push(chunk));
+		request.on('end', () => {
+			received.push({ url: request.url, headers: request.headers, body: Buffer.concat(chunks).toString() });
+			response.statusCode = statuses[received.length - 1] ?? 200;
+			response.end('ignored');
+		});
+	});
+
+	await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+	return {
+		url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/s`,
+		received,
+		close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+	};
+};
 
 describe('createUploader', () => {
 	test('returns undefined when no value is given', () => {
@@ -181,13 +233,15 @@ describe('S3Uploader - compress=gzip', () => {
 
 		await uploader.upload({ key: 'room/call/client.jsonl', sourcePath: await sourceFile(text), contentType: 'application/x-ndjson', compressible: true });
 
-		const { Body, ContentEncoding, ContentType, Metadata } = lastCommand(send).input;
+		const { ContentEncoding, ContentType, ContentLength, Metadata } = lastCommand(send).input;
+		const Body = sentBody(send) as Buffer;
 
 		expect(ContentEncoding).toBe('gzip');
 		expect(ContentType).toBe('application/x-ndjson');
 		expect(Metadata).toEqual({ 'source-size': String(Buffer.byteLength(text)) });
-		expect(gunzipSync(Body as Buffer).toString()).toBe(text);
-		expect((Body as Buffer).length).toBeLessThan(Buffer.byteLength(text));
+		expect(gunzipSync(Body).toString()).toBe(text);
+		expect(Body.length).toBeLessThan(Buffer.byteLength(text));
+		expect(ContentLength).toBe(Body.length);
 	});
 
 	test('leaves what is not compressible as it is, such as call summaries', async () => {
@@ -210,7 +264,7 @@ describe('S3Uploader - compress=gzip', () => {
 		await uploader.upload({ key: 'k.jsonl', sourcePath: await sourceFile('{"n":1}\n'), contentType: 'application/x-ndjson', compressible: true });
 
 		expect(lastCommand(send).input.ContentEncoding).toBeUndefined();
-		expect(lastCommand(send).input.Body?.toString()).toBe('{"n":1}\n');
+		expect(String(sentBody(send))).toBe('{"n":1}\n');
 	});
 
 	test('head reports the size before compression, so a stored file is recognised', async () => {
@@ -247,12 +301,12 @@ describe('S3Uploader - sourcePath', () => {
 
 		await uploader.upload({ key: 'room/call/client.jsonl', sourcePath, contentType: 'application/x-ndjson' });
 
-		const { Bucket, Key, Body, ContentType } = lastCommand(send).input;
+		const { Bucket, Key, ContentType } = lastCommand(send).input;
 
 		expect(Bucket).toBe('samples');
 		expect(Key).toBe('prod/room/call/client.jsonl');
 		expect(ContentType).toBe('application/x-ndjson');
-		expect(Body?.toString()).toBe('{"n":1}\n{"n":2}\n');
+		expect(String(sentBody(send))).toBe('{"n":1}\n{"n":2}\n');
 	});
 
 	test('rejects when the file is missing', async () => {
@@ -274,6 +328,82 @@ describe('S3Uploader - sourcePath', () => {
 		await uploader.upload({ key: 'room/call/client.jsonl', sourcePath, contentType: 'application/x-ndjson' });
 
 		await expect(access(sourcePath)).resolves.toBeUndefined();
+	});
+});
+
+describe('S3Uploader - staged files are streamed', () => {
+	const staged = async (text: string) => {
+		const dir = await mkdtemp(join(tmpdir(), 'uploader-stream-'));
+		const sourcePath = join(dir, 'call__client__1.jsonl');
+
+		await writeFile(sourcePath, text);
+
+		return { dir, sourcePath };
+	};
+	const failure = (status: number) => Object.assign(new Error(`status ${status}`), { $metadata: { httpStatusCode: status } });
+
+	test('sends a stream with the length of the file, never the file read whole', async () => {
+		const { send, client } = stubClient();
+		const text = '{"n":1}\n'.repeat(1000);
+		const { sourcePath } = await staged(text);
+
+		await new S3Uploader(s3Config('s3://samples'), client).upload({ key: 'k.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+
+		const { Body, ContentLength } = lastCommand(send).input;
+
+		expect(Body).toBeInstanceOf(Readable);
+		expect(ContentLength).toBe(text.length);
+		expect(String(sentBody(send))).toBe(text);
+	});
+
+	test('tries a file again with a fresh stream after a 5xx or a network failure, as often as maxAttempts allows', async () => {
+		const { send, client } = stubClient();
+		const text = '{"n":2}\n'.repeat(100);
+		const { sourcePath } = await staged(text);
+		const bodies: string[] = [];
+
+		send.mockImplementationOnce(async (command: PutObjectCommand) => {
+			bodies.push(String(await readStream(command.input.Body as Readable)));
+			throw failure(503);
+		});
+		send.mockImplementationOnce(async (command: PutObjectCommand) => {
+			bodies.push(String(await readStream(command.input.Body as Readable)));
+			throw new Error('ECONNRESET');
+		});
+
+		await new S3Uploader(s3Config('s3://samples?maxAttempts=3'), client).upload({ key: 'k.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+
+		expect(send).toHaveBeenCalledTimes(3);
+		expect([ ...bodies, String(sentBody(send)) ]).toEqual([ text, text, text ]);
+	});
+
+	test('gives up on a 4xx at once, and after maxAttempts otherwise', async () => {
+		const { send, client } = stubClient();
+		const { sourcePath } = await staged('{"n":3}\n');
+
+		send.mockRejectedValueOnce(failure(403));
+		await expect(new S3Uploader(s3Config('s3://samples?maxAttempts=3'), client)
+			.upload({ key: 'k.jsonl', sourcePath, contentType: 'application/x-ndjson' })).rejects.toThrow('status 403');
+		expect(send).toHaveBeenCalledTimes(1);
+
+		send.mockClear();
+		send.mockRejectedValueOnce(failure(500)).mockRejectedValueOnce(failure(502));
+		await expect(new S3Uploader(s3Config('s3://samples?maxAttempts=2'), client)
+			.upload({ key: 'k.jsonl', sourcePath, contentType: 'application/x-ndjson' })).rejects.toThrow('status 502');
+		expect(send).toHaveBeenCalledTimes(2);
+	});
+
+	test('removes the compressed copy after the upload, also when it failed', async () => {
+		const { send, client } = stubClient();
+		const { dir, sourcePath } = await staged('{"n":4}\n'.repeat(100));
+		const uploader = new S3Uploader(s3Config('s3://samples?compress=gzip&maxAttempts=1'), client);
+
+		await uploader.upload({ key: 'a.jsonl', sourcePath, contentType: 'application/x-ndjson', compressible: true });
+		expect(await readdir(dir)).toEqual([ 'call__client__1.jsonl' ]);
+
+		send.mockRejectedValueOnce(failure(500));
+		await expect(uploader.upload({ key: 'b.jsonl', sourcePath, contentType: 'application/x-ndjson', compressible: true })).rejects.toThrow();
+		expect(await readdir(dir)).toEqual([ 'call__client__1.jsonl' ]);
 	});
 });
 
@@ -351,29 +481,71 @@ describe('HttpUploader', () => {
 		expect(impl).toHaveBeenCalledTimes(2);
 	});
 
-	test('reads the file and POSTs its contents', async () => {
-		const impl = stubFetch({});
+	test('reads the file and POSTs its contents, with its type, length and token', async () => {
+		const server = await collector();
 		const dir = await mkdtemp(join(tmpdir(), 'http-uploader-'));
 		const sourcePath = join(dir, 'client.jsonl');
 
 		await writeFile(sourcePath, '{"n":1}\n');
 
-		await new HttpUploader(httpConfig('https://collector/s'), impl).upload({ key: 'room/c.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+		try {
+			await new HttpUploader(httpConfig(`${server.url}?credentialsEnv=COLLECTOR`, { COLLECTOR_TOKEN: 't0ken' }), stubFetch())
+				.upload({ key: 'room/c.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+		} finally {
+			await server.close();
+		}
 
-		expect(impl.mock.calls[0][0]).toBe('https://collector/s/room/c.jsonl');
-		expect(impl.mock.calls[0][1]?.body?.toString()).toBe('{"n":1}\n');
+		expect(server.received).toHaveLength(1);
+		expect(server.received[0]).toMatchObject({ url: '/s/room/c.jsonl', body: '{"n":1}\n' });
+		expect(server.received[0].headers).toMatchObject({ 'content-type': 'application/x-ndjson', 'content-length': '8', authorization: 'Bearer t0ken' });
+	});
+
+	test('streams a staged file, opened again for a retry, and gives up on a 4xx', async () => {
+		const server = await collector(503, 200, 400);
+		const dir = await mkdtemp(join(tmpdir(), 'http-uploader-'));
+		const sourcePath = join(dir, 'client.jsonl');
+		const text = '{"n":1}\n'.repeat(100_000);
+		const uploader = new HttpUploader(httpConfig(`${server.url}?maxAttempts=3`), stubFetch());
+
+		await writeFile(sourcePath, text);
+
+		try {
+			await uploader.upload({ key: 'room/c.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+			expect(server.received.map(({ body }) => body.length)).toEqual([ text.length, text.length ]);
+
+			await expect(uploader.upload({ key: 'room/d.jsonl', sourcePath, contentType: 'application/x-ndjson' })).rejects.toThrow(/400/);
+			expect(server.received).toHaveLength(3);
+		} finally {
+			await server.close();
+		}
+	});
+
+	test('treats a refused connection like a network failure: tries again, then fails', async () => {
+		const server = await collector();
+		const dir = await mkdtemp(join(tmpdir(), 'http-uploader-'));
+		const sourcePath = join(dir, 'client.jsonl');
+
+		await writeFile(sourcePath, 'x');
+		await server.close();
+
+		await expect(new HttpUploader(httpConfig(`${server.url}?maxAttempts=2`), stubFetch())
+			.upload({ key: 'k', sourcePath, contentType: 'application/x-ndjson' })).rejects.toThrow(/ECONNREFUSED/);
 	});
 
 	test('does not delete the source file after successful upload (cleanup is ObserverService-owned)', async () => {
-		const impl = stubFetch({});
+		const server = await collector();
 		const dir = await mkdtemp(join(tmpdir(), 'http-uploader-delete-'));
 		const sourcePath = join(dir, 'client.jsonl');
 
 		await writeFile(sourcePath, '{"n":1}\n');
 
-		const uploader = new HttpUploader(httpConfig('https://collector/s?deleteAfterUpload=true'), impl);
+		const uploader = new HttpUploader(httpConfig(`${server.url}?deleteAfterUpload=true`), stubFetch());
 
-		await uploader.upload({ key: 'room/call/client.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+		try {
+			await uploader.upload({ key: 'room/call/client.jsonl', sourcePath, contentType: 'application/x-ndjson' });
+		} finally {
+			await server.close();
+		}
 
 		await expect(access(sourcePath)).resolves.toBeUndefined();
 	});
@@ -400,7 +572,7 @@ describe('Uploader contract', () => {
 		await new S3Uploader(s3Config('s3://samples'), client)
 			.upload({ key: 'k', body: 'from-memory', sourcePath, contentType: 'application/json' });
 
-		expect(lastCommand(send).input.Body?.toString()).toBe('from-disk');
+		expect(String(sentBody(send))).toBe('from-disk');
 	});
 
 	test('S3Uploader counts completed and failed uploads', async () => {

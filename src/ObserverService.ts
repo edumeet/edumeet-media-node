@@ -17,6 +17,7 @@ import {
 	setObserverLogger,
 } from '@observertc/observer-js';
 import { Uploader } from './uploader/Uploader';
+import { COMPRESSED_COPY_SUFFIX } from './uploader/compressedCopy';
 import { PartedJsonlSink } from './PartedJsonlSink';
 import { randomUUID } from 'crypto';
 
@@ -70,6 +71,24 @@ const roomPrefix = ({ tenantFqdn, roomId }: RoomLabels): string =>
  * session, which may still be uploading.
  */
 const STAGED_FILE = /^([A-Za-z0-9._-]+?)__([A-Za-z0-9._-]+?)(?:__(\d+))?\.jsonl$/;
+
+/**
+ * What one samples channel may send. A client sends a sample every few seconds,
+ * about 3 KB per second in small calls and more with many tracks; the budget
+ * leaves room for large calls and stops a client that writes a disk full. A
+ * sample over the budget is dropped, not queued.
+ */
+export const SAMPLE_BYTES_PER_SECOND = 64 * 1024;
+export const SAMPLE_BURST_BYTES = 1024 * 1024;
+
+/**
+ * Clients one samples channel may report for. Each client is a file of its own
+ * on the node, and an honest client names one, or two around its join.
+ */
+export const MAX_CLIENTS_PER_CHANNEL = 4;
+
+/** Client files uploaded at the same time; the rest wait for a slot. */
+export const MAX_CONCURRENT_UPLOADS = 2;
 
 /** The library logs as `(moduleName, message, ...details)`; pino would keep only the first string. */
 const forward = (level: 'debug' | 'warn' | 'error') =>
@@ -299,6 +318,12 @@ export class ObserverService extends Observer {
 
 	public rejectedSamples = 0;
 
+	/** Samples dropped because their channel was over its budget or its number of clients. */
+	public droppedSamples = 0;
+
+	private uploadsRunning = 0;
+	private readonly uploadsWaiting: Array<() => void> = [];
+
 	/**
 	 * Get the store ready for this process and settle what the previous one left
 	 * behind. Files still in the store were written by clients of a process that
@@ -317,6 +342,13 @@ export class ObserverService extends Observer {
 		if (!uploader) return;
 
 		for (const name of await readdir(samplesStorePath)) {
+			// A compressed copy that an upload stopped by the crash had made.
+			if (name.endsWith(COMPRESSED_COPY_SUFFIX)) {
+				await unlink(join(samplesStorePath, name)).catch(() => undefined);
+
+				continue;
+			}
+
 			const match = STAGED_FILE.exec(name);
 
 			if (!match) continue;
@@ -371,8 +403,33 @@ export class ObserverService extends Observer {
 	public addDataConsumer(dataConsumer: DataConsumer, callId: string, labels: RoomLabels = {}): void {
 		logger.debug('addDataConsumer() [id: %s]', dataConsumer.id);
 
+		let budget = SAMPLE_BURST_BYTES;
+		let refilledAt = Date.now();
+		let warned = false;
+		const clients = new Set<string>();
+
+		const drop = (reason: string) => {
+			this.droppedSamples++;
+
+			if (warned) return;
+
+			warned = true;
+			logger.warn('addDataConsumer() dropping samples, %s [dataConsumerId: %s, callId: %s]', reason, dataConsumer.id, forLog(callId));
+		};
+
 		const onMessage = (payload: Buffer | string) => {
 			try {
+				// Checked before the sample is parsed, which costs more than its size.
+				const size = Buffer.isBuffer(payload) ? payload.length : Buffer.byteLength(payload);
+				const now = Date.now();
+
+				budget = Math.min(SAMPLE_BURST_BYTES, budget + ((Math.max(0, now - refilledAt) * SAMPLE_BYTES_PER_SECOND) / 1000));
+				refilledAt = now;
+
+				if (size > budget) return drop('over the byte budget');
+
+				budget -= size;
+
 				const text = Buffer.isBuffer(payload)
 					? payload.toString('utf8')
 					: String(payload);
@@ -384,6 +441,12 @@ export class ObserverService extends Observer {
 					logger.debug('addDataConsumer() rejected sample for another call [dataConsumerId: %s, callId: %s]', dataConsumer.id, forLog(sample?.callId));
 
 					return;
+				}
+
+				if (typeof sample.clientId === 'string' && !clients.has(sample.clientId)) {
+					if (clients.size >= MAX_CLIENTS_PER_CHANNEL) return drop('too many clients on one channel');
+
+					clients.add(sample.clientId);
 				}
 
 				const claimed = sample.attachments;
@@ -510,6 +573,33 @@ export class ObserverService extends Observer {
 	 * otherwise looks identical to success.
 	 */
 	private async uploadClientFile(
+		uploader: Uploader,
+		file: RoomLabels & { callId: string, clientId: string, sourcePath: string, leftover?: boolean, partStartedAt?: number },
+	): Promise<void> {
+		return this.inUploadSlot(() => this.uploadClientFileNow(uploader, file));
+	}
+
+	/**
+	 * Runs `work` once fewer than `MAX_CONCURRENT_UPLOADS` uploads are running.
+	 * Many clients leave at the end of a meeting, and each upload holds a file and
+	 * a connection open.
+	 */
+	private async inUploadSlot(work: () => Promise<void>): Promise<void> {
+		if (this.uploadsRunning < MAX_CONCURRENT_UPLOADS) this.uploadsRunning++;
+		// The upload that finishes hands its slot over.
+		else await new Promise<void>((resolve) => this.uploadsWaiting.push(resolve));
+
+		try {
+			await work();
+		} finally {
+			const next = this.uploadsWaiting.shift();
+
+			if (next) next();
+			else this.uploadsRunning--;
+		}
+	}
+
+	private async uploadClientFileNow(
 		uploader: Uploader,
 		file: RoomLabels & { callId: string, clientId: string, sourcePath: string, leftover?: boolean, partStartedAt?: number },
 	): Promise<void> {

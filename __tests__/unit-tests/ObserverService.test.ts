@@ -3,7 +3,7 @@ import * as mediasoup from 'mediasoup';
 import { access, mkdir, mkdtemp, readdir, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { ObservedCallAppData, ObserverService } from '../../src/ObserverService';
+import { MAX_CLIENTS_PER_CHANNEL, MAX_CONCURRENT_UPLOADS, ObservedCallAppData, ObserverService, SAMPLE_BURST_BYTES, SAMPLE_BYTES_PER_SECOND } from '../../src/ObserverService';
 import { Uploader, UploadOptions } from '../../src/uploader/Uploader';
 
 const stubUploader = (deleteAfterUpload: boolean, fail = false, stored?: Record<string, number>) => {
@@ -458,6 +458,60 @@ describe('ObserverService - addDataConsumer', () => {
 		svc.close();
 	});
 
+	test('drops what a channel sends beyond its byte budget, before parsing it, and takes samples again as the budget refills', () => {
+		const svc = new ObserverService({});
+		const accept = jest.spyOn(svc, 'accept');
+		const dataConsumer = fakeDataConsumer();
+		const parse = jest.spyOn(JSON, 'parse');
+		let now = 1_000_000;
+		const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+		const big = JSON.stringify({ callId: 'call-1', clientId: 'client-1', timestamp: 1, peerConnections: [], pad: 'x'.repeat(200 * 1024) });
+
+		try {
+			svc.addDataConsumer(dataConsumer as never, 'call-1');
+
+			const fits = Math.floor(SAMPLE_BURST_BYTES / big.length);
+
+			for (let i = 0; i < fits; i++) dataConsumer.handlers.message(big);
+			expect(accept).toHaveBeenCalledTimes(fits);
+
+			parse.mockClear();
+			dataConsumer.handlers.message(big);
+			expect(accept).toHaveBeenCalledTimes(fits);
+			expect(parse).not.toHaveBeenCalled();
+			expect(svc.droppedSamples).toBe(1);
+
+			// Long enough for one more.
+			now += Math.ceil((big.length * 1000) / SAMPLE_BYTES_PER_SECOND);
+			dataConsumer.handlers.message(big);
+			expect(accept).toHaveBeenCalledTimes(fits + 1);
+		} finally {
+			clock.mockRestore();
+			parse.mockRestore();
+			svc.close();
+		}
+	});
+
+	test('a channel reports for a few clients, not for any number', () => {
+		const svc = new ObserverService({});
+		const accept = jest.spyOn(svc, 'accept');
+		const dataConsumer = fakeDataConsumer();
+		const message = (clientId: string) => JSON.stringify({ callId: 'call-1', clientId, timestamp: Date.now(), peerConnections: [] });
+
+		svc.addDataConsumer(dataConsumer as never, 'call-1');
+
+		for (let i = 0; i < MAX_CLIENTS_PER_CHANNEL; i++) dataConsumer.handlers.message(message(`client-${i}`));
+		dataConsumer.handlers.message(message('one-too-many'));
+		dataConsumer.handlers.message(message('client-0'));
+
+		expect(accept.mock.calls.map(([ sample ]) => sample.clientId)).toEqual([
+			...Array.from({ length: MAX_CLIENTS_PER_CHANNEL }, (_, i) => `client-${i}`),
+			'client-0',
+		]);
+		expect(svc.droppedSamples).toBe(1);
+		svc.close();
+	});
+
 	test('files a call where the room server says, whatever the sample claims', () => {
 		const svc = new ObserverService({});
 		const accept = jest.spyOn(svc, 'accept');
@@ -628,6 +682,19 @@ describe('ObserverService - prepareStore', () => {
 		expect(await exists(staged)).toBe(true);
 	});
 
+	test('removes compressed copies that an interrupted upload left', async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'observer-service-'));
+
+		await writeFile(join(directory, 'call-1__client-1__1700000000000.jsonl.gz-upload'), 'half a copy');
+
+		const { uploader, calls } = stubUploader(true);
+
+		await new ObserverService({ samplesStorePath: directory, uploader }).prepareStore();
+
+		expect(calls).toHaveLength(0);
+		expect(await readdir(directory)).toEqual([]);
+	});
+
 	test('leaves files alone without an uploader', async () => {
 		const directory = await mkdtemp(join(tmpdir(), 'observer-service-'));
 		const staged = join(directory, 'call-3__client-3.jsonl');
@@ -661,5 +728,42 @@ describe('ObserverService - unconfigured node', () => {
 		expect(mediasoup.observer.listenerCount('newworker')).toBe(before + 1);
 		svc.close();
 		expect(mediasoup.observer.listenerCount('newworker')).toBe(before);
+	});
+});
+
+describe('ObserverService - upload queue', () => {
+	test(`uploads at most ${MAX_CONCURRENT_UPLOADS} client files at the same time, and all of them in the end`, async () => {
+		const directory = await mkdtemp(join(tmpdir(), 'observer-service-'));
+		let running = 0;
+		let most = 0;
+		const keys: string[] = [];
+		const uploader: Uploader = {
+			deleteAfterUpload: false,
+			upload: async ({ key }: UploadOptions) => {
+				running++;
+				most = Math.max(most, running);
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				keys.push(key);
+				running--;
+			},
+		};
+
+		for (let i = 0; i < 6; i++) {
+			await writeFile(join(directory, `call-1__client-${i}.jsonl`), `${JSON.stringify({ attachments: { tenantFqdn: 'rooms.example.org', roomId: 'room-1' } })}\n`);
+		}
+
+		// eslint-disable-next-line no-unused-vars
+		type UploadClientFile = { uploadClientFile: (uploader: Uploader, file: object) => Promise<void> };
+		const service = new ObserverService({ samplesStorePath: directory, uploader });
+
+		const upload = (service as unknown as UploadClientFile).uploadClientFile.bind(service);
+
+		await Promise.all(Array.from({ length: 6 }, (_, i) => upload(uploader, {
+			tenantFqdn: 'rooms.example.org', roomId: 'room-1', callId: 'call-1', clientId: `client-${i}`, sourcePath: join(directory, `call-1__client-${i}.jsonl`),
+		})));
+
+		expect(most).toBe(MAX_CONCURRENT_UPLOADS);
+		expect(keys).toHaveLength(6);
+		expect(running).toBe(0);
 	});
 });
