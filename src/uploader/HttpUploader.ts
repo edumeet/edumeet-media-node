@@ -53,18 +53,28 @@ const postFile = async (target: string, sourcePath: string, headers: Record<stri
 		const send = new URL(target).protocol === 'https:' ? httpsRequest : httpRequest;
 
 		return await new Promise<Answer>((resolve, reject) => {
+			let answer: Answer | undefined;
+			// A collector may refuse a request before it has the whole body (401, 413) and close
+			// the connection, so sending the rest, or reading the rest of the answer, fails. Once
+			// there is a refusal, that failure is not a network failure: the refusal stands and
+			// decides whether to try again. An early 2xx does not stand: the file may not all
+			// have arrived, so the failure counts.
+			const fail = (error: Error) => (answer && !answer.ok ? resolve(answer) : reject(error));
+
 			const request = send(target, { method: 'POST', headers: { ...headers, 'content-length': String(length) }, timeout: REQUEST_TIMEOUT_MS }, (response) => {
 				const status = response.statusCode ?? 0;
+				const received: Answer = { ok: status >= 200 && status < 300, status, statusText: response.statusMessage ?? '' };
 
+				answer = received;
 				// Read to the end, so the connection is released.
 				response.resume();
-				response.on('end', () => resolve({ ok: status >= 200 && status < 300, status, statusText: response.statusMessage ?? '' }));
-				response.on('error', reject);
+				response.on('end', () => resolve(received));
+				response.on('error', fail);
 			});
 
 			request.on('timeout', () => request.destroy(new Error(`POST ${target} timed out`)));
-			request.on('error', reject);
-			pipeline(file, request).catch(reject);
+			request.on('error', fail);
+			pipeline(file, request).catch(fail);
 		});
 	} finally {
 		file.destroy();

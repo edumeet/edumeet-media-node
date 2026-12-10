@@ -1,6 +1,6 @@
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { Logger } from 'edumeet-common';
-import { access, mkdtemp, readdir, writeFile } from 'fs/promises';
+import { access, mkdtemp, readdir, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createServer } from 'http';
@@ -530,6 +530,87 @@ describe('HttpUploader', () => {
 
 		await expect(new HttpUploader(httpConfig(`${server.url}?maxAttempts=2`), stubFetch())
 			.upload({ key: 'k', sourcePath, contentType: 'application/x-ndjson' })).rejects.toThrow(/ECONNREFUSED/);
+	});
+
+	describe('a collector that answers before it has read the body', () => {
+		/**
+		 * A collector that answers `status` as soon as a request starts, without reading the body
+		 * (as when it refuses the token or the size), and then closes the connection: `end`
+		 * closes it once the answer is out, `reset` drops it while the answer is still coming.
+		 */
+		const earlyAnswer = async (status: number, close: 'end' | 'reset') => {
+			const requests: string[] = [];
+			const server = createServer((request, response) => {
+				requests.push(request.url ?? '');
+				response.writeHead(status, { 'connection': 'close', 'content-length': '64' });
+
+				if (close === 'end') {
+					response.end('x'.repeat(64), () => request.socket.end());
+				} else {
+					// Long enough for the answer's headers to be read; the upload waits on the full socket.
+					response.write('refused', () => setTimeout(() => request.socket.destroy(), 100));
+				}
+			});
+
+			await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+			const dir = await mkdtemp(join(tmpdir(), 'http-uploader-early-'));
+			const sourcePath = join(dir, 'client.jsonl');
+
+			// Large enough that the upload is still sending when the answer comes.
+			await writeFile(sourcePath, Buffer.alloc(32 * 1024 * 1024, 'x'));
+
+			return {
+				url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/s`,
+				sourcePath,
+				requests,
+				close: async () => {
+					await new Promise<void>((resolve) => server.close(() => resolve()));
+					await rm(dir, { recursive: true, force: true });
+				},
+			};
+		};
+
+		test.each([
+			[ 401, 'end' ], [ 413, 'end' ], [ 401, 'reset' ], [ 413, 'reset' ],
+		] as const)('fails on %d without trying again, connection closed with %s', async (status, close) => {
+			const server = await earlyAnswer(status, close);
+
+			try {
+				await expect(new HttpUploader(httpConfig(`${server.url}?maxAttempts=3`), stubFetch())
+					.upload({ key: 'k', sourcePath: server.sourcePath, contentType: 'application/x-ndjson' }))
+					.rejects.toThrow(new RegExp(`failed with ${status}`));
+				expect(server.requests).toHaveLength(1);
+			} finally {
+				await server.close();
+			}
+		});
+
+		test('tries a 503 again, connection dropped while the answer is coming', async () => {
+			const server = await earlyAnswer(503, 'reset');
+
+			try {
+				await expect(new HttpUploader(httpConfig(`${server.url}?maxAttempts=2`), stubFetch())
+					.upload({ key: 'k', sourcePath: server.sourcePath, contentType: 'application/x-ndjson' }))
+					.rejects.toThrow(/failed with 503/);
+				expect(server.requests).toHaveLength(2);
+			} finally {
+				await server.close();
+			}
+		});
+
+		test('does not take an early 200 for an upload, connection dropped before the file is sent', async () => {
+			const server = await earlyAnswer(200, 'reset');
+
+			try {
+				await expect(new HttpUploader(httpConfig(`${server.url}?maxAttempts=2`), stubFetch())
+					.upload({ key: 'k', sourcePath: server.sourcePath, contentType: 'application/x-ndjson' }))
+					.rejects.toThrow(/ECONNRESET/);
+				expect(server.requests).toHaveLength(2);
+			} finally {
+				await server.close();
+			}
+		});
 	});
 
 	test('does not delete the source file after successful upload (cleanup is ObserverService-owned)', async () => {
