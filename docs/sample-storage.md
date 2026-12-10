@@ -14,6 +14,26 @@ it uploads those files and sends call summaries and router samples directly from
 The media node collects samples only when `--samplesStorePath` is set. Uploading also requires
 `--samplesUploadUri`.
 
+### Limits
+
+Clients choose what they send on the samples channel, so the media node bounds it:
+
+- **Bytes per channel:** each `observertc-samples` channel may send 64 KiB per second on average,
+  with bursts of up to 1 MiB. A client in a small call sends about 3 KB per second (one sample every
+  five seconds); calls with many tracks send more. A sample beyond the budget is dropped, before it
+  is parsed. The first drop on a channel is logged as a warning.
+- **Clients per channel:** a channel may report for 4 clients. Each client gets a file of its own,
+  and an honest client names one, or two around its join. Samples for a fifth client are dropped.
+- **Uploads:** at most 2 per-client files are uploaded at the same time; the others wait. A file is
+  streamed from disk, never read into memory whole, so its size does not matter to the node's memory.
+  With `compress=gzip`, the file is first written compressed next to the original, as
+  `<file>.gz-upload`, and that copy is removed after the upload (or at the next start, if the node
+  stopped during it): the staging area needs room for it.
+
+The budget limits how fast the staging area can fill, not how full it gets: many clients over many
+hours can still fill it. Give it a size limit of its own (a volume or a filesystem with a quota) rather
+than the disk the rest of the host needs.
+
 ### Options
 
 | Option | Purpose |
@@ -212,9 +232,16 @@ key space or escaping the configured HTTP base path.
   stays in the store and is retried at the next start with uploads configured; a call summary or
   router sample is lost.
 - HTTP makes up to `maxAttempts` total requests (three by default), retrying network errors, `429`
-  and `5xx` with exponential backoff. Each request has a 30-second timeout. Other `4xx` responses
-  fail immediately, since retrying a rejected request will not help.
-- S3 delegates retries to the AWS SDK.
+  and `5xx` with exponential backoff. A request with an in-memory body has a 30-second timeout; a
+  per-client file is sent as a stream, and its request fails after 30 seconds without progress. Other
+  `4xx` responses fail immediately, since retrying a rejected request will not help. A per-client file
+  does not follow redirects: point the URI at the address that takes the upload.
+- S3 delegates retries of in-memory bodies to the AWS SDK. A per-client file is sent as a stream, which
+  the SDK cannot send twice, so the media node retries it itself: up to `maxAttempts` attempts (three
+  by default), on network errors, `429` and `5xx`, each from the start of the file. Every S3 request
+  fails after 30 seconds without progress (10 seconds to connect), so a store that stops answering
+  does not hold an upload forever. A streamed file goes out with `aws-chunked` encoding and a checksum,
+  which the store must accept (tested with versitygw 1.11.0).
 
 ### Examples
 

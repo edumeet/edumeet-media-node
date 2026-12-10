@@ -1,5 +1,8 @@
 import { Logger } from 'edumeet-common';
-import { readFile } from 'fs/promises';
+import { open } from 'fs/promises';
+import { request as httpRequest } from 'http';
+import { request as httpsRequest } from 'https';
+import { pipeline } from 'stream/promises';
 import { HttpConfig } from './samplesUploadUri';
 import { Uploader, UploadOptions } from './Uploader';
 
@@ -10,6 +13,9 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const RETRY_BASE_DELAY_MS = 100;
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** What an attempt got back; the body of the answer is never read. */
+type Answer = { ok: boolean, status: number, statusText: string };
 
 /** 429 and 5xx are worth another go; other 4xx mean the request itself is wrong. */
 const isRetriable = (status: number): boolean => status === 429 || status >= 500;
@@ -28,6 +34,41 @@ const discardBody = async (response: Response): Promise<void> => {
 	} catch {
 		// Already consumed, already errored, or a stubbed fetch with no body at
 		// all. Nothing left to release either way, and the upload does not care.
+	}
+};
+
+/**
+ * POST a staged file, streamed from disk at the pace the connection takes it,
+ * so it is never in memory whole: a client's samples can be larger than the
+ * memory the node has. Not through fetch, which reads a streamed request body
+ * as fast as the disk gives it and so holds the file in memory after all. The
+ * timeout is for a connection that goes silent, not for the whole upload.
+ */
+const postFile = async (target: string, sourcePath: string, headers: Record<string, string>): Promise<Answer> => {
+	const handle = await open(sourcePath, 'r');
+	const file = handle.createReadStream({ autoClose: false });
+
+	try {
+		const length = (await handle.stat()).size;
+		const send = new URL(target).protocol === 'https:' ? httpsRequest : httpRequest;
+
+		return await new Promise<Answer>((resolve, reject) => {
+			const request = send(target, { method: 'POST', headers: { ...headers, 'content-length': String(length) }, timeout: REQUEST_TIMEOUT_MS }, (response) => {
+				const status = response.statusCode ?? 0;
+
+				// Read to the end, so the connection is released.
+				response.resume();
+				response.on('end', () => resolve({ ok: status >= 200 && status < 300, status, statusText: response.statusMessage ?? '' }));
+				response.on('error', reject);
+			});
+
+			request.on('timeout', () => request.destroy(new Error(`POST ${target} timed out`)));
+			request.on('error', reject);
+			pipeline(file, request).catch(reject);
+		});
+	} finally {
+		file.destroy();
+		await handle.close();
 	}
 };
 
@@ -70,13 +111,27 @@ export class HttpUploader implements Uploader {
 		this.stats.ongoingUploads++;
 
 		try {
-			const payload = sourcePath !== undefined ? await readFile(sourcePath) : body;
-
-			if (payload === undefined) {
+			if (sourcePath === undefined && body === undefined) {
 				throw new Error(`upload() neither body nor sourcePath given [key: ${key}]`);
 			}
 
-			await this.post(this.buildUrl(key), payload, contentType);
+			const target = this.buildUrl(key);
+
+			await this.post(target, contentType, async (headers) => {
+				// A staged file is opened again for each attempt: a stream is read once.
+				if (sourcePath !== undefined) return postFile(target, sourcePath, headers);
+
+				const response = await this.fetchImpl(target, {
+					method: 'POST',
+					headers,
+					body,
+					signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+				});
+
+				await discardBody(response);
+
+				return response;
+			});
 
 			this.stats.completedUploads++;
 		} catch (error) {
@@ -89,24 +144,25 @@ export class HttpUploader implements Uploader {
 	}
 
 	/** One logical upload, with at most `maxAttempts` requests including the first. */
-	private async post(target: string, payload: NonNullable<UploadOptions['body']>, contentType: string): Promise<void> {
+	private async post(
+		target: string,
+		contentType: string,
+		// eslint-disable-next-line no-unused-vars
+		attempt: (headers: Record<string, string>) => Promise<Answer>,
+	): Promise<void> {
+		const headers = {
+			'content-type': contentType,
+			...(this.token && { authorization: `Bearer ${this.token}` }),
+		};
 		let lastError: Error | undefined;
 
-		for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
-			if (attempt > 1) await delay(RETRY_BASE_DELAY_MS * (2 ** (attempt - 2)));
+		for (let count = 1; count <= this.maxAttempts; count++) {
+			if (count > 1) await delay(RETRY_BASE_DELAY_MS * (2 ** (count - 2)));
 
-			let response: Response;
+			let answer: Answer;
 
 			try {
-				response = await this.fetchImpl(target, {
-					method: 'POST',
-					headers: {
-						'content-type': contentType,
-						...(this.token && { authorization: `Bearer ${this.token}` }),
-					},
-					body: payload,
-					signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-				});
+				answer = await attempt(headers);
 			} catch (error) {
 				// Network failure or timeout, both worth retrying.
 				lastError = error as Error;
@@ -114,17 +170,15 @@ export class HttpUploader implements Uploader {
 				continue;
 			}
 
-			await discardBody(response);
-
-			if (response.ok) {
-				logger.debug('post() uploaded [url: %s, status: %d]', target, response.status);
+			if (answer.ok) {
+				logger.debug('post() uploaded [url: %s, status: %d]', target, answer.status);
 
 				return;
 			}
 
-			lastError = new Error(`POST ${target} failed with ${response.status} ${response.statusText}`);
+			lastError = new Error(`POST ${target} failed with ${answer.status} ${answer.statusText}`);
 
-			if (!isRetriable(response.status)) break;
+			if (!isRetriable(answer.status)) break;
 		}
 
 		throw lastError;
